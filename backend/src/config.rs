@@ -14,7 +14,6 @@ pub struct Config {
     pub audio_format: String,
     pub data_url: String,
     pub refresh_interval_secs: u64,
-    pub target_lufs: f32,
     pub custom_list_path: PathBuf,
 }
 
@@ -29,7 +28,6 @@ struct FileConfig {
     audio_format: Option<String>,
     data_url: Option<String>,
     refresh_interval_secs: Option<u64>,
-    target_lufs: Option<f32>,
     custom_list_path: Option<PathBuf>,
 }
 
@@ -68,12 +66,6 @@ impl Config {
 
         let refresh_interval_secs = file_cfg.refresh_interval_secs.unwrap_or(43_200);
 
-        let target_lufs = env_non_empty("UNCENSOR_TARGET_LUFS")
-            .and_then(|v| v.parse::<f32>().ok())
-            .or(file_cfg.target_lufs)
-            .unwrap_or(-14.0)
-            .clamp(-30.0, -5.0);
-
         let custom_list_path = env_non_empty("UNCENSOR_CUSTOM_LIST_PATH")
             .map(PathBuf::from)
             .or(file_cfg.custom_list_path)
@@ -88,13 +80,8 @@ impl Config {
             audio_format,
             data_url,
             refresh_interval_secs,
-            target_lufs,
             custom_list_path,
         }
-    }
-
-    pub fn loudnorm_filter(&self) -> String {
-        format!("loudnorm=I={:.1}:TP=-1.5:LRA=11", self.target_lufs)
     }
 }
 

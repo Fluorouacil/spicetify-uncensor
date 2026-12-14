@@ -10,8 +10,10 @@ mod matcher;
 mod routes;
 mod soundcloud;
 mod streamer;
+mod track_cache;
 
 use axum::body::Body;
+use axum::http::header::HeaderName;
 use axum::http::{header, HeaderValue, Method, Request};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -30,6 +32,7 @@ use std::time::Duration;
 use streamer::Streamer;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
+use track_cache::TrackCache;
 
 #[tokio::main]
 async fn main() {
@@ -67,6 +70,7 @@ async fn main() {
     let downloader = Arc::new(Downloader::new(config.clone(), client));
     let streamer = Arc::new(Streamer::new(config.clone(), sc.clone()));
     let hls = Arc::new(HlsProxy::new(sc.clone()));
+    let track_cache = Arc::new(TrackCache::new(config.clone(), sc.clone(), hls.clone()));
     let loudness = Arc::new(LoudnessAnalyzer::new(
         config.ffmpeg_path.clone(),
         hls.clone(),
@@ -78,6 +82,7 @@ async fn main() {
         downloader,
         streamer,
         hls,
+        track_cache,
         loudness,
         sc,
         custom,
@@ -98,6 +103,8 @@ async fn main() {
             header::ACCEPT_RANGES,
             header::CONTENT_LENGTH,
             header::CONTENT_TYPE,
+            HeaderName::from_static("x-audio-cached"),
+            HeaderName::from_static("x-audio-duration"),
         ]);
 
     let app = routes::router(state)

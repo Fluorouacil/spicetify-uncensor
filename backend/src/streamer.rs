@@ -161,8 +161,6 @@ impl Streamer {
         }
 
         cmd.arg("-vn")
-            .arg("-af")
-            .arg(self.config.loudnorm_filter())
             .arg("-f")
             .arg("mp3")
             .arg("-b:a")

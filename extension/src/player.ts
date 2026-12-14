@@ -1,11 +1,10 @@
-import Hls from "hls.js";
 import {
   addCustomTrack,
   checkTrack,
+  fetchAudioStatus,
   fetchLoudness,
-  getHlsManifestUrl,
+  getCachedAudioUrl,
   getLiveStreamUrl,
-  getProxyUrl,
   getStreamUrl,
   removeCustomTrack,
   resolveStream,
@@ -82,7 +81,13 @@ export function extractCurrentTrack(): TrackInfo | null {
 export class UncensorPlayer {
   private audio: HTMLAudioElement;
   private engine: AudioEngine;
-  private hls: Hls | null = null;
+  private mse: MediaSource | null = null;
+  private mseObjectUrl: string | null = null;
+  private mseAbort: AbortController | null = null;
+  private mseEnded = false;
+  private isMseMode = false;
+  private isSeekableAudio = false;
+  private lastSeekTargetSec: number | null = null;
   private activeUri: string | null = null;
   private currentTrack: TrackInfo | null = null;
   private isReplacing = false;
@@ -104,6 +109,7 @@ export class UncensorPlayer {
   private prefetchedUris = new Set<string>();
   private oneTimeTarget: TrackInfo | null = null;
   private generation = 0;
+  private currentTrackLufs: number | null = null;
 
   constructor() {
     this.audio = new Audio();
@@ -417,11 +423,56 @@ export class UncensorPlayer {
     this.engine.setVolume(this.savedVolume, this.userMuted);
   }
 
-  private destroyHls(): void {
-    if (this.hls) {
-      this.hls.destroy();
-      this.hls = null;
+  private cleanupMse(): void {
+    if (this.mseAbort) {
+      this.mseAbort.abort();
+      this.mseAbort = null;
     }
+    if (this.mseObjectUrl) {
+      URL.revokeObjectURL(this.mseObjectUrl);
+      this.mseObjectUrl = null;
+    }
+    this.mse = null;
+    this.mseEnded = false;
+    this.isMseMode = false;
+  }
+
+  private canUseMseAudio(durationSec?: number | null): boolean {
+    if (typeof MediaSource === "undefined" || typeof MediaSource.isTypeSupported !== "function") {
+      return false;
+    }
+    if (!MediaSource.isTypeSupported("audio/mpeg")) {
+      return false;
+    }
+    return durationSec == null || durationSec <= 420;
+  }
+
+  private getBufferedEnd(): number {
+    let maxEnd = 0;
+    try {
+      for (let i = 0; i < this.audio.buffered.length; i++) {
+        const end = this.audio.buffered.end(i);
+        if (end > maxEnd) maxEnd = end;
+      }
+    } catch {
+      // ignore buffered inspection error
+    }
+    return maxEnd;
+  }
+
+  private isTimeBuffered(sec: number): boolean {
+    try {
+      for (let i = 0; i < this.audio.buffered.length; i++) {
+        const start = this.audio.buffered.start(i);
+        const end = this.audio.buffered.end(i);
+        if (sec >= start - 0.1 && sec <= end + 0.1) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
   }
 
   private async onSongChange(): Promise<void> {
@@ -539,7 +590,7 @@ export class UncensorPlayer {
     this.prefetchTimer = window.setTimeout(() => {
       this.prefetchTimer = null;
       void this.prefetchNextInQueue();
-    }, 1500);
+    }, 3500);
   }
 
   private async prefetchNextInQueue(): Promise<void> {
@@ -669,13 +720,17 @@ export class UncensorPlayer {
       this.seekDebounceTimer = null;
     }
 
-    this.destroyHls();
+    this.cleanupMse();
     this.activeUri = track.uri;
     this.currentTrack = track;
 
     const gen = ++this.generation;
     this.pendingSeekTargetSec = null;
+    this.lastSeekTargetSec = null;
     this.isReplacing = true;
+    this.isLegacyLiveMode = false;
+    this.isSeekableAudio = false;
+    this.isMseMode = false;
     this.streamOffsetSec = Math.max(0, startSec);
     this.lastSeekAtMs = Date.now();
 
@@ -683,12 +738,19 @@ export class UncensorPlayer {
     this.audio.onerror = null;
     this.audio.onloadedmetadata = null;
     this.audio.pause();
-    const initialLufs = resolved.loudness_lufs ?? -7.5;
-    this.engine.setTrackLufs(initialLufs);
+    this.currentTrackLufs = resolved.loudness_lufs ?? null;
+    this.engine.setTrackLufs(this.currentTrackLufs ?? -7.5);
     if (resolved.loudness_lufs == null && resolved.is_hls) {
-      void fetchLoudness(track.artist, track.title, false, this.activeAbort?.signal).then(
+      const abortSignal = this.activeAbort?.signal;
+      void fetchLoudness(track.artist, track.title, false, abortSignal).then(
         (measured) => {
-          if (measured !== null && gen === this.generation && this.isReplacing) {
+          if (
+            measured !== null &&
+            !abortSignal?.aborted &&
+            this.isReplacing &&
+            this.activeUri === track.uri
+          ) {
+            this.currentTrackLufs = measured;
             this.engine.setTrackLufs(measured);
           }
         }
@@ -725,7 +787,9 @@ export class UncensorPlayer {
 
       if (alignSeek) {
         const curSec = Spicetify.Player.getProgress() / 1000;
-        const targetSec = this.isLegacyLiveMode ? this.streamOffsetSec : this.audio.currentTime;
+        const targetSec = this.isLegacyLiveMode || !this.isSeekableAudio
+          ? this.streamOffsetSec
+          : this.audio.currentTime;
         if (!Number.isFinite(curSec) || Math.abs(curSec - targetSec) > 0.4) {
           const posMs = targetSec <= 0.1 ? 0 : Math.max(2, Math.round(targetSec * 1000));
           try {
@@ -739,54 +803,233 @@ export class UncensorPlayer {
       this.syncPlayState();
     };
 
-    if (resolved.is_hls && Hls.isSupported()) {
-      this.isLegacyLiveMode = false;
-      this.streamOffsetSec = 0;
-
-      const hls = new Hls({
-        enableWorker: false,
-        lowLatencyMode: false,
-        backBufferLength: Infinity,
-        maxBufferLength: 120,
-        maxMaxBufferLength: 300,
-        maxBufferSize: 60 * 1000 * 1000,
-        startPosition: startSec,
-      });
-      this.hls = hls;
-
-      let retriedNetwork = false;
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (gen !== this.generation || !this.isReplacing || !data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !retriedNetwork) {
-          retriedNetwork = true;
-          hls.startLoad();
-          return;
-        }
-        this.destroyHls();
-        this.connectLegacyLiveStream(track, startSec, true);
-      });
-
-      this.audio.oncanplay = () => {
-        this.audio.oncanplay = null;
-        finishReady(false);
-      };
-
-      hls.loadSource(getHlsManifestUrl(track.artist, track.title));
-      hls.attachMedia(this.audio);
+    if (resolved.cached) {
+      this.connectDirectCachedAudio(track, startSec, gen, finishReady, false);
       this.startSyncLoop();
       return;
     }
 
-    if (!resolved.is_hls) {
-      this.isLegacyLiveMode = false;
-      this.streamOffsetSec = 0;
-      this.audio.src = getProxyUrl(track.artist, track.title);
+    if (this.canUseMseAudio(resolved.duration_sec)) {
+      this.connectMseCachedAudio(track, startSec, gen, finishReady);
+      this.startSyncLoop();
+      return;
+    }
 
-      const onMeta = () => {
+    this.connectDirectCachedAudio(track, startSec, gen, finishReady, true);
+    this.startSyncLoop();
+  }
+
+  private connectMseCachedAudio(
+    track: TrackInfo,
+    startSec: number,
+    gen: number,
+    finishReady: (alignSeek: boolean) => void
+  ): void {
+    this.cleanupMse();
+    const mse = new MediaSource();
+    const objectUrl = URL.createObjectURL(mse);
+    const abort = new AbortController();
+    this.mse = mse;
+    this.mseObjectUrl = objectUrl;
+    this.mseAbort = abort;
+    this.mseEnded = false;
+    this.isMseMode = true;
+    this.isSeekableAudio = true;
+    this.streamOffsetSec = 0;
+
+    let fellBack = false;
+    const fallbackToDirect = () => {
+      if (fellBack || gen !== this.generation || !this.isReplacing) return;
+      fellBack = true;
+      this.cleanupMse();
+      const rawSec = Spicetify.Player.getProgress() / 1000;
+      const curSec = Number.isFinite(rawSec) && rawSec > 0 ? rawSec : startSec;
+      this.connectDirectCachedAudio(track, curSec, gen, finishReady, true);
+    };
+
+    this.audio.onerror = () => {
+      this.audio.onerror = null;
+      fallbackToDirect();
+    };
+
+    mse.addEventListener(
+      "sourceopen",
+      () => {
+        void (async () => {
+          if (gen !== this.generation || !this.isReplacing || abort.signal.aborted) return;
+          let sb: SourceBuffer;
+          try {
+            sb = mse.addSourceBuffer("audio/mpeg");
+            if (sb.mode !== "sequence") {
+              sb.mode = "sequence";
+            }
+          } catch {
+            fallbackToDirect();
+            return;
+          }
+
+          const waitUpdateEnd = () =>
+            new Promise<void>((resolve, reject) => {
+              if (!sb.updating) {
+                resolve();
+                return;
+              }
+              const onEnd = () => {
+                sb.removeEventListener("updateend", onEnd);
+                sb.removeEventListener("error", onErr);
+                resolve();
+              };
+              const onErr = () => {
+                sb.removeEventListener("updateend", onEnd);
+                sb.removeEventListener("error", onErr);
+                reject(new Error("SourceBuffer error"));
+              };
+              sb.addEventListener("updateend", onEnd);
+              sb.addEventListener("error", onErr);
+            });
+
+          const appendChunk = async (chunk: Uint8Array) => {
+            if (gen !== this.generation || !this.isReplacing || abort.signal.aborted) return;
+            if (mse.readyState !== "open") throw new Error("MediaSource not open");
+            await waitUpdateEnd();
+            if (gen !== this.generation || !this.isReplacing || abort.signal.aborted) return;
+            if (mse.readyState !== "open") throw new Error("MediaSource not open");
+            const copy = new Uint8Array(chunk.byteLength);
+            copy.set(chunk);
+            sb.appendBuffer(copy.buffer);
+            await waitUpdateEnd();
+          };
+
+          let startedReady = false;
+          const maybeMarkReady = () => {
+            if (startedReady || gen !== this.generation || !this.isReplacing) return;
+            const bufEnd = this.getBufferedEnd();
+            if ((startSec <= 0.25 && bufEnd > 0.1) || bufEnd >= startSec + 0.1) {
+              startedReady = true;
+              if (startSec > 0.25) {
+                this.lastSeekAtMs = Date.now();
+                this.lastSeekTargetSec = startSec;
+                this.audio.currentTime = startSec;
+              }
+              finishReady(false);
+            }
+          };
+
+          try {
+            const resp = await fetch(getCachedAudioUrl(track.artist, track.title), {
+              signal: abort.signal,
+            });
+            if (!resp.ok || !resp.body) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+
+            const reader = resp.body.getReader();
+            let pending = new Uint8Array(0);
+            const FIRST_FLUSH_BYTES = 8 * 1024;
+            const BATCH_BYTES = 64 * 1024;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (gen !== this.generation || !this.isReplacing || abort.signal.aborted) {
+                try {
+                  await reader.cancel();
+                } catch {
+                  // ignore
+                }
+                return;
+              }
+
+              if (value && value.byteLength > 0) {
+                const merged = new Uint8Array(pending.byteLength + value.byteLength);
+                merged.set(pending, 0);
+                merged.set(value, pending.byteLength);
+                pending = merged;
+              }
+
+              const threshold = startedReady ? BATCH_BYTES : FIRST_FLUSH_BYTES;
+              if (pending.byteLength >= threshold || (done && pending.byteLength > 0)) {
+                const toAppend = pending;
+                pending = new Uint8Array(0);
+                await appendChunk(toAppend);
+                if (gen !== this.generation || !this.isReplacing || abort.signal.aborted) return;
+                if (!startedReady) {
+                  maybeMarkReady();
+                } else {
+                  this.checkPendingMseSeek();
+                }
+              }
+
+              if (done) break;
+            }
+
+            await waitUpdateEnd();
+            if (gen !== this.generation || !this.isReplacing || abort.signal.aborted) return;
+            if (mse.readyState === "open") {
+              mse.endOfStream();
+            }
+            this.mseEnded = true;
+
+            if (!startedReady) {
+              startedReady = true;
+              if (startSec > 0.25) {
+                const dur = this.audio.duration;
+                const clamped =
+                  Number.isFinite(dur) && dur > 0.25 ? Math.min(startSec, dur - 0.25) : startSec;
+                this.lastSeekAtMs = Date.now();
+                this.lastSeekTargetSec = clamped;
+                this.audio.currentTime = clamped;
+              }
+              finishReady(false);
+            }
+            this.checkPendingMseSeek();
+          } catch {
+            if (!abort.signal.aborted) {
+              fallbackToDirect();
+            }
+          }
+        })();
+      },
+      { once: true }
+    );
+
+    this.audio.src = objectUrl;
+  }
+
+  private connectDirectCachedAudio(
+    track: TrackInfo,
+    startSec: number,
+    gen: number,
+    finishReady: (alignSeek: boolean) => void,
+    allowOffset: boolean
+  ): void {
+    this.cleanupMse();
+    this.isLegacyLiveMode = false;
+    this.isMseMode = false;
+    this.pendingSeekTargetSec = null;
+    this.lastSeekTargetSec = null;
+    this.audio.oncanplay = null;
+    this.audio.onerror = null;
+    this.audio.onloadedmetadata = null;
+
+    if (!allowOffset) {
+      this.streamOffsetSec = 0;
+      this.isSeekableAudio = true;
+      this.audio.src = getCachedAudioUrl(track.artist, track.title);
+
+      let completed = false;
+      const onReady = () => {
+        if (completed) return;
+        completed = true;
         this.audio.onloadedmetadata = null;
+        this.audio.oncanplay = null;
         if (gen !== this.generation || !this.isReplacing) return;
         if (startSec > 0.25) {
-          this.audio.currentTime = startSec;
+          const dur = this.audio.duration;
+          const clamped =
+            Number.isFinite(dur) && dur > 0.25 ? Math.min(startSec, dur - 0.25) : startSec;
+          this.lastSeekAtMs = Date.now();
+          this.lastSeekTargetSec = clamped;
+          this.audio.currentTime = clamped;
         }
         finishReady(false);
       };
@@ -794,22 +1037,79 @@ export class UncensorPlayer {
       this.audio.onerror = () => {
         this.audio.onerror = null;
         if (gen !== this.generation || !this.isReplacing) return;
-        this.cancelPlaybackHold(true);
-        this.stopReplacement();
-        Spicetify.showNotification(`Не удалось воспроизвести стрим: ${track.artist} — ${track.title}`, true);
+        const rawSec = Spicetify.Player.getProgress() / 1000;
+        const curSec = Number.isFinite(rawSec) && rawSec > 0 ? rawSec : startSec;
+        this.connectLegacyLiveStream(track, curSec, true);
       };
 
       if (this.audio.readyState >= 1) {
-        onMeta();
+        onReady();
       } else {
-        this.audio.onloadedmetadata = onMeta;
+        this.audio.onloadedmetadata = onReady;
+        this.audio.oncanplay = onReady;
       }
-
-      this.startSyncLoop();
       return;
     }
 
-    this.connectLegacyLiveStream(track, startSec, true);
+    this.streamOffsetSec = startSec > 0.25 ? startSec : 0;
+    this.isSeekableAudio = false;
+    this.audio.src = getCachedAudioUrl(track.artist, track.title, startSec);
+
+    let completed = false;
+    const onReady = () => {
+      if (completed) return;
+      completed = true;
+      this.audio.onloadedmetadata = null;
+      this.audio.oncanplay = null;
+      if (gen !== this.generation || !this.isReplacing) return;
+      try {
+        this.isSeekableAudio =
+          this.streamOffsetSec === 0 &&
+          this.audio.seekable.length > 0 &&
+          this.audio.seekable.end(0) > 1;
+      } catch {
+        this.isSeekableAudio = false;
+      }
+      finishReady(false);
+    };
+
+    this.audio.onerror = () => {
+      this.audio.onerror = null;
+      if (gen !== this.generation || !this.isReplacing) return;
+      const rawSec = Spicetify.Player.getProgress() / 1000;
+      const curSec = Number.isFinite(rawSec) && rawSec > 0 ? rawSec : startSec;
+      this.connectLegacyLiveStream(track, curSec, true);
+    };
+
+    if (this.audio.readyState >= 1) {
+      onReady();
+    } else {
+      this.audio.onloadedmetadata = onReady;
+      this.audio.oncanplay = onReady;
+    }
+  }
+
+  private checkPendingMseSeek(): void {
+    if (!this.isMseMode || this.pendingSeekTargetSec === null || !this.isReplacing) return;
+    const rawSec = Spicetify.Player.getProgress() / 1000;
+    const spotifySec = Number.isFinite(rawSec) ? rawSec : this.pendingSeekTargetSec;
+    const bufEnd = this.getBufferedEnd();
+
+    if (!this.mseEnded && bufEnd < spotifySec + 0.15) {
+      return;
+    }
+
+    let target = spotifySec;
+    if (this.mseEnded && Number.isFinite(this.audio.duration) && this.audio.duration > 0.25) {
+      target = Math.min(target, this.audio.duration - 0.25);
+    }
+    target = Math.max(0, target);
+
+    this.pendingSeekTargetSec = null;
+    this.lastSeekAtMs = Date.now();
+    this.lastSeekTargetSec = target;
+    this.audio.currentTime = target;
+    this.syncPlayState();
   }
 
   private connectLegacyLiveStream(track: TrackInfo, startSec: number, initial: boolean): void {
@@ -829,11 +1129,14 @@ export class UncensorPlayer {
       this.seekDebounceTimer = null;
     }
 
-    this.destroyHls();
+    this.cleanupMse();
     const gen = ++this.generation;
     this.pendingSeekTargetSec = null;
+    this.lastSeekTargetSec = null;
     this.isReplacing = true;
     this.isLegacyLiveMode = true;
+    this.isSeekableAudio = false;
+    this.isMseMode = false;
     this.streamOffsetSec = Math.max(0, startSec);
     this.lastSeekAtMs = Date.now();
 
@@ -841,7 +1144,7 @@ export class UncensorPlayer {
     this.audio.onerror = null;
     this.audio.onloadedmetadata = null;
     this.audio.pause();
-    this.engine.setTrackLufs(-14.0);
+    this.engine.setTrackLufs(this.currentTrackLufs ?? -7.5);
     this.audio.src = getLiveStreamUrl(track.artist, track.title, this.streamOffsetSec);
 
     this.audio.oncanplay = () => {
@@ -911,11 +1214,15 @@ export class UncensorPlayer {
     this.currentTrack = track;
     this.isReplacing = true;
     this.isLegacyLiveMode = false;
+    this.isSeekableAudio = true;
+    this.isMseMode = false;
     this.streamOffsetSec = 0;
 
+    this.currentTrackLufs = null;
     this.engine.setTrackLufs(-7.5);
     void fetchLoudness(track.artist, track.title, true, controller.signal).then((measured) => {
       if (measured !== null && gen === this.generation && this.isReplacing) {
+        this.currentTrackLufs = measured;
         this.engine.setTrackLufs(measured);
       }
     });
@@ -968,7 +1275,9 @@ export class UncensorPlayer {
   private stopReplacement(): void {
     this.generation++;
     this.activeUri = null;
+    this.currentTrackLufs = null;
     this.pendingSeekTargetSec = null;
+    this.lastSeekTargetSec = null;
     this.cancelPlaybackHold(false);
 
     if (this.activeAbort) {
@@ -991,7 +1300,7 @@ export class UncensorPlayer {
       this.seekDebounceTimer = null;
     }
 
-    this.destroyHls();
+    this.cleanupMse();
 
     this.audio.oncanplay = null;
     this.audio.onerror = null;
@@ -1000,6 +1309,8 @@ export class UncensorPlayer {
     if (this.isReplacing) {
       this.isReplacing = false;
       this.isLegacyLiveMode = false;
+      this.isSeekableAudio = false;
+      this.isMseMode = false;
       this.currentTrack = null;
       this.streamOffsetSec = 0;
       this.audio.pause();
@@ -1026,11 +1337,106 @@ export class UncensorPlayer {
     const spotifySec = Spicetify.Player.getProgress() / 1000;
     if (!Number.isFinite(spotifySec)) return;
 
-    if (!this.isLegacyLiveMode) {
-      if (Date.now() - this.lastSeekAtMs < 600) return;
-      if (Math.abs(this.audio.currentTime - spotifySec) > 0.8) {
+    if (this.isMseMode) {
+      if (this.pendingSeekTargetSec !== null) {
+        if (Math.abs(spotifySec - this.pendingSeekTargetSec) > 1.0) {
+          this.pendingSeekTargetSec = spotifySec;
+        }
+        this.checkPendingMseSeek();
+        return;
+      }
+
+      if (
+        this.audio.seeking &&
+        this.lastSeekTargetSec !== null &&
+        Math.abs(spotifySec - this.lastSeekTargetSec) <= 1.5
+      ) {
+        return;
+      }
+
+      if (Math.abs(this.audio.currentTime - spotifySec) > 0.5) {
+        if (this.mseEnded || this.isTimeBuffered(spotifySec)) {
+          if (Date.now() - this.lastSeekAtMs < 120) return;
+          let target = Math.max(0, spotifySec);
+          if (this.mseEnded && Number.isFinite(this.audio.duration) && this.audio.duration > 0.25) {
+            target = Math.min(target, this.audio.duration - 0.25);
+          }
+          this.lastSeekAtMs = Date.now();
+          this.lastSeekTargetSec = target;
+          this.audio.currentTime = target;
+          this.syncPlayState();
+        } else {
+          this.pendingSeekTargetSec = spotifySec;
+          if (!this.audio.paused) {
+            this.audio.pause();
+          }
+        }
+      }
+      return;
+    }
+
+    if (this.isSeekableAudio && !this.isLegacyLiveMode) {
+      if (
+        this.audio.seeking &&
+        this.lastSeekTargetSec !== null &&
+        Math.abs(spotifySec - this.lastSeekTargetSec) <= 1.5
+      ) {
+        return;
+      }
+      if (Date.now() - this.lastSeekAtMs < 150) return;
+      if (Math.abs(this.audio.currentTime - spotifySec) > 0.5) {
+        let target = Math.max(0, spotifySec);
+        if (Number.isFinite(this.audio.duration) && this.audio.duration > 0.25) {
+          target = Math.min(target, this.audio.duration - 0.25);
+        }
         this.lastSeekAtMs = Date.now();
-        this.audio.currentTime = spotifySec;
+        this.lastSeekTargetSec = target;
+        this.audio.currentTime = target;
+        this.syncPlayState();
+      }
+      return;
+    }
+
+    if (!this.isLegacyLiveMode) {
+      if (this.audio.readyState < 2 || Date.now() - this.lastSeekAtMs < 350) return;
+      const effectiveSec = this.streamOffsetSec + this.audio.currentTime;
+      if (Math.abs(effectiveSec - spotifySec) > 1.0 && this.currentTrack) {
+        const targetTrack = this.currentTrack;
+        if (this.seekDebounceTimer !== null && this.pendingSeekTargetSec !== null) {
+          if (Math.abs(spotifySec - this.pendingSeekTargetSec) <= 1.0) {
+            return;
+          }
+          clearTimeout(this.seekDebounceTimer);
+        }
+        this.pendingSeekTargetSec = spotifySec;
+        this.seekDebounceTimer = window.setTimeout(() => {
+          this.seekDebounceTimer = null;
+          this.pendingSeekTargetSec = null;
+          if (!this.isReplacing || this.activeUri !== targetTrack.uri) return;
+          void (async () => {
+            const st = await fetchAudioStatus(
+              targetTrack.artist,
+              targetTrack.title,
+              this.activeAbort?.signal
+            );
+            if (!this.isReplacing || this.activeUri !== targetTrack.uri) return;
+            const freshRaw = Spicetify.Player.getProgress() / 1000;
+            const freshSec = Number.isFinite(freshRaw) && freshRaw > 0 ? freshRaw : 0;
+            const gen = ++this.generation;
+            this.lastSeekAtMs = Date.now();
+            this.connectDirectCachedAudio(
+              targetTrack,
+              freshSec,
+              gen,
+              () => {
+                if (gen === this.generation && this.isReplacing) {
+                  this.syncPlayState();
+                }
+              },
+              !(st?.cached ?? false)
+            );
+          })();
+        }, 80);
       }
       return;
     }

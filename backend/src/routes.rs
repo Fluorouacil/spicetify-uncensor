@@ -6,8 +6,10 @@ use crate::hls_proxy::HlsProxy;
 use crate::loudness::LoudnessAnalyzer;
 use crate::soundcloud::SoundCloudClient;
 use crate::streamer::Streamer;
+use crate::track_cache::{parse_byte_range, stream_entry, TrackCache, TrackCacheStatus};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::header::HeaderName;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,6 +27,7 @@ pub struct AppState {
     pub downloader: Arc<Downloader>,
     pub streamer: Arc<Streamer>,
     pub hls: Arc<HlsProxy>,
+    pub track_cache: Arc<TrackCache>,
     pub loudness: Arc<LoudnessAnalyzer>,
     pub sc: Arc<SoundCloudClient>,
     pub custom: Arc<CustomTrackList>,
@@ -36,6 +39,8 @@ pub fn router(state: AppState) -> Router {
         .route("/check", post(check))
         .route("/custom", get(list_custom).post(add_custom).delete(remove_custom))
         .route("/resolve", post(resolve))
+        .route("/audio", get(audio_stream))
+        .route("/audio/status", get(audio_status))
         .route("/loudness", get(loudness))
         .route("/hls/manifest", get(hls_manifest))
         .route("/hls/seg/{id}", get(hls_segment))
@@ -194,6 +199,8 @@ struct ResolveResponse {
     source: String,
     title: String,
     is_hls: bool,
+    cached: bool,
+    duration_sec: Option<f64>,
     loudness_lufs: Option<f32>,
 }
 
@@ -218,31 +225,48 @@ async fn resolve(
     Json(payload): Json<CheckRequest>,
 ) -> Result<Json<ResolveResponse>, (StatusCode, Json<ErrorResponse>)> {
     info!("resolve request: {} - {}", payload.artist, payload.title);
+    let track_key = LoudnessAnalyzer::track_key(&payload.artist, &payload.title);
+    let loudness_lufs = state.loudness.get_cached(&track_key).await;
+    let cache_status = state.track_cache.status(&track_key).await;
+
+    if cache_status.cached {
+        return Ok(Json(ResolveResponse {
+            ready: true,
+            source: "cache".to_string(),
+            title: payload.title,
+            is_hls: false,
+            cached: true,
+            duration_sec: cache_status.duration_sec,
+            loudness_lufs,
+        }));
+    }
+
     match state.streamer.resolve(&payload.artist, &payload.title).await {
         Ok(resolved) => {
             let is_hls = resolved.url.contains(".m3u8");
-            let track_key = LoudnessAnalyzer::track_key(&payload.artist, &payload.title);
-            let loudness_lufs = state.loudness.get_cached(&track_key).await;
+            let base = base_url(&state.config);
 
-            if is_hls {
-                let base = base_url(&state.config);
-                state
-                    .hls
-                    .clone()
-                    .prefetch_head(resolved.url.clone(), base.clone());
-                if loudness_lufs.is_none() {
-                    state.loudness.clone().prefetch_hls(
-                        track_key,
-                        resolved.url.clone(),
-                        base,
-                    );
-                }
+            state.track_cache.clone().prefetch(
+                track_key.clone(),
+                resolved.clone(),
+                base.clone(),
+            );
+
+            if is_hls && loudness_lufs.is_none() {
+                state.loudness.clone().prefetch_hls(
+                    track_key,
+                    resolved.url.clone(),
+                    base,
+                );
             }
+
             Ok(Json(ResolveResponse {
                 ready: true,
                 source: resolved.source,
                 title: resolved.title,
                 is_hls,
+                cached: false,
+                duration_sec: cache_status.duration_sec,
                 loudness_lufs,
             }))
         }
@@ -250,6 +274,126 @@ async fn resolve(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: err }),
         )),
+    }
+}
+
+async fn audio_status(
+    State(state): State<AppState>,
+    Query(query): Query<StreamQuery>,
+) -> Json<TrackCacheStatus> {
+    let track_key = LoudnessAnalyzer::track_key(&query.artist, &query.title);
+    Json(state.track_cache.status(&track_key).await)
+}
+
+async fn audio_stream(
+    State(state): State<AppState>,
+    Query(query): Query<LiveQuery>,
+    req_headers: HeaderMap,
+) -> Response {
+    let start_sec = query.t.unwrap_or(0.0).max(0.0);
+    let track_key = LoudnessAnalyzer::track_key(&query.artist, &query.title);
+
+    let entry = if let Some(completed) = state.track_cache.get_completed(&track_key).await {
+        completed
+    } else {
+        let resolved = match state.streamer.resolve(&query.artist, &query.title).await {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse { error: err }),
+                )
+                    .into_response()
+            }
+        };
+        let base = base_url(&state.config);
+        state
+            .track_cache
+            .get_or_start(track_key, resolved, base)
+            .await
+    };
+
+    if start_sec <= 0.25 {
+        if let Some((bytes, content_type, duration_sec)) = entry.snapshot_completed().await {
+            let total = bytes.len();
+            if let Some(range_raw) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                let Ok((start, end)) = parse_byte_range(range_raw, total) else {
+                    let mut res = Response::new(Body::empty());
+                    *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                        res.headers_mut().insert(header::CONTENT_RANGE, val);
+                    }
+                    return res;
+                };
+
+                let slice_len = end - start + 1;
+                let mut res = Response::new(Body::from(bytes.slice(start..=end)));
+                *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+                set_cached_audio_headers(
+                    res.headers_mut(),
+                    &content_type,
+                    slice_len,
+                    duration_sec,
+                    true,
+                );
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                    res.headers_mut().insert(header::CONTENT_RANGE, val);
+                }
+                return res;
+            }
+
+            let mut res = Response::new(Body::from(bytes));
+            set_cached_audio_headers(res.headers_mut(), &content_type, total, duration_sec, true);
+            return res;
+        }
+    }
+
+    let (content_type, duration_sec) = entry.metadata().await;
+    let mut res = Response::new(Body::from_stream(stream_entry(entry, start_sec)));
+    if let Ok(val) = HeaderValue::from_str(&content_type) {
+        res.headers_mut().insert(header::CONTENT_TYPE, val);
+    }
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut().insert(
+        HeaderName::from_static("x-audio-cached"),
+        HeaderValue::from_static("0"),
+    );
+    if let Some(dur) = duration_sec {
+        if let Ok(val) = HeaderValue::from_str(&format!("{dur:.3}")) {
+            res.headers_mut()
+                .insert(HeaderName::from_static("x-audio-duration"), val);
+        }
+    }
+    res
+}
+
+fn set_cached_audio_headers(
+    headers: &mut HeaderMap,
+    content_type: &str,
+    content_len: usize,
+    duration_sec: Option<f64>,
+    cached: bool,
+) {
+    if let Ok(val) = HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&content_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-audio-cached"),
+        HeaderValue::from_static(if cached { "1" } else { "0" }),
+    );
+    if let Some(dur) = duration_sec {
+        if let Ok(val) = HeaderValue::from_str(&format!("{dur:.3}")) {
+            headers.insert(HeaderName::from_static("x-audio-duration"), val);
+        }
     }
 }
 

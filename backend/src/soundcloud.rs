@@ -603,14 +603,17 @@ fn transcoding_priority(tc: &ScTranscoding) -> (bool, u8) {
     let preset = tc.preset.as_deref().unwrap_or("");
 
     let non_snip = !tc.snipped;
+    let is_hls_master = mime == "audio/mpegurl";
+    let is_mp3 = !is_hls_master && (preset.contains("mp3") || mime.contains("audio/mpeg"));
+
     let tier = if protocol == "progressive" {
+        5
+    } else if protocol == "hls" && is_mp3 {
         4
-    } else if protocol == "hls" && mime != "audio/mpegurl" {
-        if preset.contains("160") || preset.contains("mp3") || preset.contains("opus") {
-            3
-        } else {
-            2
-        }
+    } else if protocol == "hls" && !is_hls_master && preset.contains("160") {
+        3
+    } else if protocol == "hls" && !is_hls_master {
+        2
     } else if protocol == "hls" {
         1
     } else {
@@ -820,6 +823,50 @@ mod tests {
         let sorted = playable_transcodings_sorted(&tcs);
         assert_eq!(sorted.first().map(|t| t.url.as_str()), Some("https://api/160"));
         assert!(!sorted.iter().any(|t| t.url.contains("cbc") || t.url.contains("ctr")));
+    }
+
+    #[test]
+    fn prioritizes_mp3_hls_above_aac_160_and_progressive_above_hls() {
+        let hls_aac_160 = ScTranscoding {
+            url: "https://api/hls-aac-160".into(),
+            preset: Some("aac_160k".into()),
+            snipped: false,
+            format: Some(ScFormat {
+                protocol: Some("hls".into()),
+                mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".into()),
+            }),
+        };
+        let hls_mp3 = ScTranscoding {
+            url: "https://api/hls-mp3".into(),
+            preset: Some("mp3_0_0".into()),
+            snipped: false,
+            format: Some(ScFormat {
+                protocol: Some("hls".into()),
+                mime_type: Some("audio/mpeg".into()),
+            }),
+        };
+        let prog_mp3 = ScTranscoding {
+            url: "https://api/prog-mp3".into(),
+            preset: Some("mp3_0_0".into()),
+            snipped: false,
+            format: Some(ScFormat {
+                protocol: Some("progressive".into()),
+                mime_type: Some("audio/mpeg".into()),
+            }),
+        };
+
+        let with_prog = vec![hls_aac_160, hls_mp3, prog_mp3];
+        let sorted_hls = playable_transcodings_sorted(&with_prog[..2]);
+        assert_eq!(
+            sorted_hls.first().map(|t| t.url.as_str()),
+            Some("https://api/hls-mp3")
+        );
+
+        let sorted_all = playable_transcodings_sorted(&with_prog);
+        assert_eq!(
+            sorted_all.first().map(|t| t.url.as_str()),
+            Some("https://api/prog-mp3")
+        );
     }
 
     #[test]

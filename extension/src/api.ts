@@ -28,7 +28,16 @@ export interface ResolveResponse {
   source: string;
   title: string;
   is_hls?: boolean;
+  cached?: boolean;
+  duration_sec?: number | null;
   loudness_lufs?: number | null;
+}
+
+export interface AudioCacheStatus {
+  cached: boolean;
+  active: boolean;
+  buffered_bytes: number;
+  duration_sec?: number | null;
 }
 
 export async function checkHealth(): Promise<HealthResponse | null> {
@@ -125,6 +134,29 @@ export function getHlsManifestUrl(artist: string, title: string): string {
 export function getProxyUrl(artist: string, title: string): string {
   const params = new URLSearchParams({ artist, title });
   return `${BASE_URL}/proxy?${params.toString()}`;
+}
+
+export function getCachedAudioUrl(artist: string, title: string, startSec?: number): string {
+  const params = new URLSearchParams({ artist, title });
+  if (startSec !== undefined && Number.isFinite(startSec) && startSec > 0.25) {
+    params.set("t", startSec.toFixed(2));
+  }
+  return `${BASE_URL}/audio?${params.toString()}`;
+}
+
+export async function fetchAudioStatus(
+  artist: string,
+  title: string,
+  signal?: AbortSignal
+): Promise<AudioCacheStatus | null> {
+  try {
+    const params = new URLSearchParams({ artist, title });
+    const res = await fetch(`${BASE_URL}/audio/status?${params.toString()}`, { signal });
+    if (!res.ok) return null;
+    return (await res.json()) as AudioCacheStatus;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchLoudness(

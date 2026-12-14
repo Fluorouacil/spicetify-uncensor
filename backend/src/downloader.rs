@@ -289,8 +289,6 @@ impl Downloader {
             .arg(&self.config.audio_format)
             .arg("--audio-quality")
             .arg("0")
-            .arg("--postprocessor-args")
-            .arg(format!("ExtractAudio+ffmpeg:-af {}", self.config.loudnorm_filter()))
             .arg("--no-warnings")
             .arg("--quiet")
             .arg("-o")

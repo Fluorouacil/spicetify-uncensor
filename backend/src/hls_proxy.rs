@@ -4,7 +4,7 @@ use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 const MANIFEST_TTL: Duration = Duration::from_secs(3 * 60);
 const SEG_URL_TTL: Duration = Duration::from_secs(15 * 60);
@@ -104,13 +104,16 @@ pub struct ManifestInfo {
     pub text: String,
     pub init_id: Option<String>,
     pub segment_ids: Vec<String>,
+    pub duration_sec: Option<f64>,
 }
 
 pub struct HlsProxy {
     sc: Arc<SoundCloudClient>,
     manifest_cache: Mutex<HashMap<String, (ManifestInfo, Instant)>>,
+    manifest_inflight: Mutex<HashMap<String, watch::Receiver<bool>>>,
     registry: Mutex<SegRegistry>,
     seg_cache: Mutex<SegByteCache>,
+    inflight: Mutex<HashMap<String, watch::Receiver<bool>>>,
 }
 
 impl HlsProxy {
@@ -118,8 +121,10 @@ impl HlsProxy {
         Self {
             sc,
             manifest_cache: Mutex::new(HashMap::new()),
+            manifest_inflight: Mutex::new(HashMap::new()),
             registry: Mutex::new(SegRegistry::new()),
             seg_cache: Mutex::new(SegByteCache::new(MAX_CACHE_BYTES)),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -128,29 +133,76 @@ impl HlsProxy {
         upstream_url: &str,
         base_url: &str,
     ) -> Result<ManifestInfo, String> {
-        {
-            let guard = self.manifest_cache.lock().await;
-            if let Some((info, ts)) = guard.get(upstream_url) {
-                if ts.elapsed() < MANIFEST_TTL {
-                    return Ok(info.clone());
+        let mut waited = false;
+        let tx = loop {
+            {
+                let guard = self.manifest_cache.lock().await;
+                if let Some((info, ts)) = guard.get(upstream_url) {
+                    if ts.elapsed() < MANIFEST_TTL {
+                        return Ok(info.clone());
+                    }
                 }
             }
+
+            let maybe_rx = {
+                let mut inflight = self.manifest_inflight.lock().await;
+                if let Some(info_cached) = self.manifest_cache.lock().await.get(upstream_url) {
+                    if info_cached.1.elapsed() < MANIFEST_TTL {
+                        return Ok(info_cached.0.clone());
+                    }
+                }
+                if !waited {
+                    if let Some(rx) = inflight.get(upstream_url) {
+                        Some(rx.clone())
+                    } else {
+                        let (tx, rx) = watch::channel(false);
+                        inflight.insert(upstream_url.to_string(), rx);
+                        break tx;
+                    }
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    inflight.insert(upstream_url.to_string(), rx);
+                    break tx;
+                }
+            };
+
+            if let Some(mut rx) = maybe_rx {
+                waited = true;
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        };
+
+        let res = async {
+            let mut raw = self.sc.fetch_text(upstream_url).await?;
+            let mut info = {
+                let mut reg = self.registry.lock().await;
+                rewrite_manifest(&raw, base_url, |u| reg.register(u))
+            };
+
+            if info.segment_ids.is_empty() && raw.contains("#EXT-X-STREAM-INF") {
+                if let Some(variant_url) = extract_first_variant_url(&raw) {
+                    raw = self.sc.fetch_text(&variant_url).await?;
+                    let mut reg = self.registry.lock().await;
+                    info = rewrite_manifest(&raw, base_url, |u| reg.register(u));
+                }
+            }
+
+            let mut cache = self.manifest_cache.lock().await;
+            if cache.len() > 256 {
+                cache.retain(|_, (_, ts)| ts.elapsed() < MANIFEST_TTL);
+            }
+            cache.insert(upstream_url.to_string(), (info.clone(), Instant::now()));
+
+            Ok(info)
         }
+        .await;
 
-        let raw = self.sc.fetch_text(upstream_url).await?;
-        let mut reg = self.registry.lock().await;
-        let info = rewrite_manifest(&raw, base_url, |u| reg.register(u));
-        drop(reg);
-
-        let mut cache = self.manifest_cache.lock().await;
-        if cache.len() > 256 {
-            cache.retain(|_, (_, ts)| ts.elapsed() < MANIFEST_TTL);
-        }
-        cache.insert(upstream_url.to_string(), (info.clone(), Instant::now()));
-
-        Ok(info)
+        self.manifest_inflight.lock().await.remove(upstream_url);
+        let _ = tx.send(true);
+        res
     }
 
+    #[allow(dead_code)]
     pub fn prefetch_head(self: Arc<Self>, upstream_url: String, base_url: String) {
         tokio::spawn(async move {
             let Ok(info) = self.get_manifest(&upstream_url, &base_url).await else {
@@ -181,27 +233,98 @@ impl HlsProxy {
             return Ok(cached);
         }
 
-        let upstream = self
-            .registry
-            .lock()
-            .await
-            .get_url(id)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "segment expired or unknown".to_string()))?;
+        let mut waited = false;
+        let tx = loop {
+            let maybe_rx = {
+                let mut inflight = self.inflight.lock().await;
+                if let Some(cached) = self.seg_cache.lock().await.get(id) {
+                    return Ok(cached);
+                }
+                if !waited {
+                    if let Some(rx) = inflight.get(id) {
+                        Some(rx.clone())
+                    } else {
+                        let (tx, rx) = watch::channel(false);
+                        inflight.insert(id.to_string(), rx);
+                        break tx;
+                    }
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    inflight.insert(id.to_string(), rx);
+                    break tx;
+                }
+            };
 
-        let (bytes, content_type) = self
-            .sc
-            .fetch_bytes(&upstream)
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+            if let Some(mut rx) = maybe_rx {
+                waited = true;
+                let _ = rx.wait_for(|done| *done).await;
+                if let Some(cached) = self.seg_cache.lock().await.get(id) {
+                    return Ok(cached);
+                }
+            }
+        };
 
-        let ct = content_type.unwrap_or_else(|| "video/mp4".to_string());
-        self.seg_cache
-            .lock()
-            .await
-            .insert(id.to_string(), bytes.clone(), ct.clone());
-
-        Ok((bytes, ct))
+        self.fetch_and_cache_segment(id, tx).await
     }
+
+    async fn fetch_and_cache_segment(
+        &self,
+        id: &str,
+        tx: watch::Sender<bool>,
+    ) -> Result<(Bytes, String), (StatusCode, String)> {
+        let res = async {
+            if let Some(cached) = self.seg_cache.lock().await.get(id) {
+                return Ok(cached);
+            }
+
+            let upstream = self
+                .registry
+                .lock()
+                .await
+                .get_url(id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "segment expired or unknown".to_string()))?;
+
+            let (bytes, content_type) = self
+                .sc
+                .fetch_bytes(&upstream)
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+            let ct = content_type.unwrap_or_else(|| "video/mp4".to_string());
+            self.seg_cache
+                .lock()
+                .await
+                .insert(id.to_string(), bytes.clone(), ct.clone());
+
+            Ok((bytes, ct))
+        }
+        .await;
+
+        self.inflight.lock().await.remove(id);
+        let _ = tx.send(true);
+        res
+    }
+}
+
+pub fn extract_first_variant_url(raw: &str) -> Option<String> {
+    let mut expect_url = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("#EXT-X-STREAM-INF") {
+            expect_url = true;
+            continue;
+        }
+        if expect_url && !trimmed.starts_with('#') {
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                return Some(trimmed.to_string());
+            }
+            expect_url = false;
+        }
+    }
+    None
 }
 
 pub fn rewrite_manifest(
@@ -213,9 +336,18 @@ pub fn rewrite_manifest(
     let mut out = String::with_capacity(raw.len());
     let mut init_id: Option<String> = None;
     let mut segment_ids = Vec::new();
+    let mut total_duration = 0.0_f64;
 
     for line in raw.lines() {
         let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
+            let dur_str = rest.split(',').next().unwrap_or("0").trim();
+            if let Ok(dur) = dur_str.parse::<f64>() {
+                if dur.is_finite() && dur > 0.0 {
+                    total_duration += dur;
+                }
+            }
+        }
         if trimmed.starts_with("#EXT-X-MAP:") {
             if let Some((prefix, rest)) = line.split_once("URI=\"") {
                 if let Some((uri, suffix)) = rest.split_once('"') {
@@ -252,6 +384,11 @@ pub fn rewrite_manifest(
         text: out,
         init_id,
         segment_ids,
+        duration_sec: if total_duration > 0.0 {
+            Some(total_duration)
+        } else {
+            None
+        },
     }
 }
 
@@ -279,10 +416,31 @@ https://cdn.example.com/seg1.m4s?sig=3
 
         assert_eq!(info.init_id.as_deref(), Some("s1"));
         assert_eq!(info.segment_ids, vec!["s2", "s3"]);
+        assert_eq!(info.duration_sec, Some(20.0));
         assert!(info.text.contains("#EXT-X-MAP:URI=\"http://127.0.0.1:18492/hls/seg/s1\""));
         assert!(info.text.contains("http://127.0.0.1:18492/hls/seg/s2"));
         assert!(info.text.contains("http://127.0.0.1:18492/hls/seg/s3"));
         assert!(!info.text.contains("https://cdn.example.com"));
+    }
+
+    #[test]
+    fn extracts_first_variant_from_master_playlist() {
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.2\"
+https://cdn.example.com/variant.m3u8
+";
+        assert_eq!(
+            extract_first_variant_url(master).as_deref(),
+            Some("https://cdn.example.com/variant.m3u8")
+        );
+
+        let media = "\
+#EXTM3U
+#EXTINF:10.0,
+https://cdn.example.com/seg0.m4s
+";
+        assert_eq!(extract_first_variant_url(media), None);
     }
 
     #[test]
@@ -298,5 +456,13 @@ https://cdn.example.com/seg1.m4s?sig=3
         assert!(cache.get("s2").is_some());
         assert!(cache.get("s3").is_some());
         assert_eq!(cache.total_bytes, 10);
+    }
+
+    #[tokio::test]
+    async fn watch_dedup_does_not_lose_wakeup_when_completed_before_await() {
+        let (tx, mut rx) = watch::channel(false);
+        let _ = tx.send(true);
+        let res = tokio::time::timeout(Duration::from_millis(100), rx.wait_for(|done| *done)).await;
+        assert!(res.is_ok());
     }
 }

@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 const MAX_CACHE_ENTRIES: usize = 512;
@@ -16,7 +16,7 @@ pub struct LoudnessAnalyzer {
     ffmpeg_path: String,
     hls: Arc<HlsProxy>,
     cache: Mutex<HashMap<String, f32>>,
-    inflight: Mutex<HashMap<String, Arc<Notify>>>,
+    inflight: Mutex<HashMap<String, watch::Receiver<bool>>>,
 }
 
 impl LoudnessAnalyzer {
@@ -137,23 +137,29 @@ impl LoudnessAnalyzer {
             return Ok(cached);
         }
 
-        let waiter = {
+        let (tx, maybe_rx) = {
             let mut inflight = self.inflight.lock().await;
-            if let Some(notify) = inflight.get(key) {
-                Some(notify.clone())
+            if let Some(cached) = self.get_cached(key).await {
+                return Ok(cached);
+            }
+            if let Some(rx) = inflight.get(key) {
+                (None, Some(rx.clone()))
             } else {
-                inflight.insert(key.to_string(), Arc::new(Notify::new()));
-                None
+                let (tx, rx) = watch::channel(false);
+                inflight.insert(key.to_string(), rx);
+                (Some(tx), None)
             }
         };
 
-        if let Some(notify) = waiter {
-            notify.notified().await;
-            return self
-                .get_cached(key)
-                .await
-                .ok_or_else(|| "concurrent loudness measurement failed".to_string());
+        if let Some(mut rx) = maybe_rx {
+            let _ = rx.wait_for(|done| *done).await;
+            if let Some(cached) = self.get_cached(key).await {
+                return Ok(cached);
+            }
+            return Err("concurrent loudness measurement failed".to_string());
         }
+
+        let tx = tx.expect("inflight sender initialized");
 
         let result = work().await;
         if let Ok(lufs) = result {
@@ -164,9 +170,8 @@ impl LoudnessAnalyzer {
             cache.insert(key.to_string(), lufs);
         }
 
-        if let Some(notify) = self.inflight.lock().await.remove(key) {
-            notify.notify_waiters();
-        }
+        self.inflight.lock().await.remove(key);
+        let _ = tx.send(true);
 
         result
     }
