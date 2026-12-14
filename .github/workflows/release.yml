@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -74,14 +74,6 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: spicetify-uncensor-linux-x64.tar.gz
-          - name: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            archive: spicetify-uncensor-macos-arm64.tar.gz
-          - name: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            archive: spicetify-uncensor-macos-x64.tar.gz
 
     steps:
       - uses: actions/checkout@v4
@@ -216,5 +208,4 @@ jobs:
             - **Windows (установщик):** `SpicetifyUncensor-Setup-windows-x64.exe` — мастер установки с выбором автозапуска и автоматическим применением в Spicetify.
             - **Windows (архив):** `spicetify-uncensor-windows-x64.zip` — распаковать и запустить `.\scripts\install.ps1` (или `-NoAutostart`).
             - **Linux (x64):** `spicetify-uncensor-linux-x64.tar.gz` — распаковать и выполнить `./scripts/install.sh` (или `--no-autostart`).
-            - **macOS (Apple Silicon / Intel):** `spicetify-uncensor-macos-arm64.tar.gz` / `spicetify-uncensor-macos-x64.tar.gz` — распаковать и выполнить `./scripts/install.sh` (или `--no-autostart`).
           files: release-assets/*

@@ -25,6 +25,7 @@ declare namespace Spicetify {
     artists?: Artist[];
     album?: Album;
     metadata?: TrackMetadata;
+    duration?: { milliseconds?: number };
   }
 
   interface PlayerData {
@@ -41,6 +42,7 @@ declare namespace Spicetify {
     function addEventListener(type: "songchange" | "onplaypause" | "onprogress", cb: (e: PlayerEvent) => void): void;
     function isPlaying(): boolean;
     function getProgress(): number;
+    function getDuration(): number;
     function getVolume(): number;
     function setVolume(volume: number): void;
     function getMute(): boolean;

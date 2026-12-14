@@ -10,6 +10,14 @@ function spotifyVolumeCurve(slider: number): number {
   return log60 * bottomFade;
 }
 
+export function computeSpotifyFadeSlider(baseSlider: number, linearMult: number): number {
+  const v = Math.max(0, Math.min(1, baseSlider));
+  const m = Math.max(0, Math.min(1, linearMult));
+  if (v <= 0.001 || m <= 0.001) return 0;
+  if (m >= 0.999) return v;
+  return Math.max(0, Math.min(v, v + Math.log10(m) / 3));
+}
+
 function readGainOffsetDb(): number {
   try {
     const raw = localStorage.getItem(STORAGE_OFFSET_DB);
@@ -29,9 +37,25 @@ export class AudioEngine {
   private offsetDb = readGainOffsetDb();
   private lastSlider = 0.5;
   private lastMuted = false;
+  private fadeMultiplier = 1.0;
 
   constructor(audio: HTMLAudioElement) {
     this.audio = audio;
+  }
+
+  setAudioElement(audio: HTMLAudioElement): void {
+    this.audio = audio;
+    this.setVolume(this.lastSlider, this.lastMuted);
+  }
+
+  setFadeMultiplier(mult: number): void {
+    const clamped = Number.isFinite(mult) ? Math.max(0, Math.min(1, mult)) : 1;
+    this.fadeMultiplier = clamped;
+    this.setVolume(this.lastSlider, this.lastMuted);
+  }
+
+  getNormalizationSettings(): { enabled: boolean; targetLufs: number } {
+    return { enabled: this.normalizeEnabled, targetLufs: this.targetLufs };
   }
 
   setSpotifyNormalization(enabled: boolean, targetLufs: number): void {
@@ -64,7 +88,7 @@ export class AudioEngine {
       this.audio.volume = 0;
       return;
     }
-    const scaled = spotifyVolumeCurve(slider) * this.computeStaticGain();
+    const scaled = spotifyVolumeCurve(slider) * this.computeStaticGain() * this.fadeMultiplier;
     this.audio.volume = Math.max(0, Math.min(1, scaled));
   }
 }
