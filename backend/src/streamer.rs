@@ -1,0 +1,358 @@
+use crate::config::Config;
+use crate::soundcloud::SoundCloudClient;
+use bytes::Bytes;
+use futures_core::Stream;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio_util::io::ReaderStream;
+use tracing::warn;
+
+const CACHE_TTL: Duration = Duration::from_secs(4 * 60);
+const M3U8_TTL: Duration = Duration::from_secs(3 * 60);
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub http_headers: HashMap<String, String>,
+    pub title: String,
+    pub source: String,
+    pub resolved_at: Instant,
+}
+
+pub struct ChildAudioStream {
+    _child: Child,
+    inner: ReaderStream<ChildStdout>,
+}
+
+impl Stream for ChildAudioStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+pub struct Streamer {
+    config: Arc<Config>,
+    sc: Arc<SoundCloudClient>,
+    cache: Mutex<HashMap<String, ResolvedStream>>,
+    m3u8_cache: Mutex<HashMap<String, (String, Instant)>>,
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl Streamer {
+    pub fn new(config: Arc<Config>, sc: Arc<SoundCloudClient>) -> Self {
+        Self {
+            config,
+            sc,
+            cache: Mutex::new(HashMap::new()),
+            m3u8_cache: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn resolve(&self, artist: &str, title: &str) -> Result<ResolvedStream, String> {
+        let key = format!("{}\0{}", artist.trim(), title.trim());
+
+        if let Some(cached) = self.get_cached(&key).await {
+            return Ok(cached);
+        }
+
+        let lock = self.track_lock(&key).await;
+        let _guard = lock.lock().await;
+
+        if let Some(cached) = self.get_cached(&key).await {
+            return Ok(cached);
+        }
+
+        let resolved = self.resolve_uncached(artist, title).await?;
+        self.cache.lock().await.insert(key, resolved.clone());
+        Ok(resolved)
+    }
+
+    pub async fn open_live_stream(
+        &self,
+        artist: &str,
+        title: &str,
+        start_sec: f64,
+    ) -> Result<ChildAudioStream, String> {
+        let resolved = self.resolve(artist, title).await?;
+        let is_hls = resolved.url.contains(".m3u8");
+
+        let sliced = if is_hls && start_sec > 0.25 {
+            match self.get_manifest(&resolved.url).await {
+                Ok(manifest) => slice_m3u8(&manifest, start_sec),
+                Err(err) => {
+                    warn!("failed to fetch m3u8 for fast seek ({err}), using ffmpeg fallback");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut cmd = Command::new(&self.config.ffmpeg_path);
+        cmd.arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+
+        if sliced.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        if sliced.is_none() {
+            let mut headers = String::new();
+            for (k, v) in &resolved.http_headers {
+                if matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "user-agent" | "referer" | "cookie" | "authorization"
+                ) {
+                    headers.push_str(k);
+                    headers.push_str(": ");
+                    headers.push_str(v);
+                    headers.push_str("\r\n");
+                }
+            }
+            if !headers.is_empty() {
+                cmd.arg("-headers").arg(headers);
+            }
+        }
+
+        if let Some((_, remainder_sec)) = &sliced {
+            cmd.arg("-protocol_whitelist")
+                .arg("pipe,http,https,tcp,tls,crypto")
+                .arg("-f")
+                .arg("hls")
+                .arg("-i")
+                .arg("pipe:0");
+            if *remainder_sec > 0.15 {
+                cmd.arg("-ss").arg(format!("{remainder_sec:.2}"));
+            }
+        } else {
+            if !is_hls {
+                cmd.arg("-reconnect")
+                    .arg("1")
+                    .arg("-reconnect_streamed")
+                    .arg("1")
+                    .arg("-reconnect_delay_max")
+                    .arg("2");
+                if start_sec > 0.25 {
+                    cmd.arg("-ss").arg(format!("{start_sec:.2}"));
+                }
+            }
+
+            cmd.arg("-i").arg(&resolved.url);
+
+            if is_hls && start_sec > 0.25 {
+                cmd.arg("-ss").arg(format!("{start_sec:.2}"));
+            }
+        }
+
+        cmd.arg("-vn")
+            .arg("-af")
+            .arg(self.config.loudnorm_filter())
+            .arg("-f")
+            .arg("mp3")
+            .arg("-b:a")
+            .arg("192k")
+            .arg("pipe:1");
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", self.config.ffmpeg_path))?;
+
+        if let Some((manifest_text, _)) = sliced {
+            if let Some(mut stdin) = child.stdin.take() {
+                tokio::spawn(async move {
+                    let _ = stdin.write_all(manifest_text.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                });
+            }
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
+
+        Ok(ChildAudioStream {
+            _child: child,
+            inner: ReaderStream::new(stdout),
+        })
+    }
+
+    async fn get_manifest(&self, url: &str) -> Result<String, String> {
+        {
+            let guard = self.m3u8_cache.lock().await;
+            if let Some((text, fetched_at)) = guard.get(url) {
+                if fetched_at.elapsed() < M3U8_TTL {
+                    return Ok(text.clone());
+                }
+            }
+        }
+
+        let text = self.sc.fetch_text(url).await?;
+        self.m3u8_cache
+            .lock()
+            .await
+            .insert(url.to_string(), (text.clone(), Instant::now()));
+        Ok(text)
+    }
+
+    async fn get_cached(&self, key: &str) -> Option<ResolvedStream> {
+        let guard = self.cache.lock().await;
+        guard
+            .get(key)
+            .filter(|entry| entry.resolved_at.elapsed() < CACHE_TTL)
+            .cloned()
+    }
+
+    async fn track_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().await;
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn resolve_uncached(&self, artist: &str, title: &str) -> Result<ResolvedStream, String> {
+        match self.sc.search_and_resolve(artist, title).await {
+            Ok(Some(stream)) => Ok(stream),
+            Ok(None) => {
+                let msg = format!(
+                    "no playable SoundCloud track found for '{} - {}' (DRM or unavailable)",
+                    artist.trim(),
+                    title.trim()
+                );
+                warn!("{msg}");
+                Err(msg)
+            }
+            Err(err) => {
+                warn!("SoundCloud resolve failed ({err})");
+                Err(format!("SoundCloud resolve failed: {err}"))
+            }
+        }
+    }
+}
+
+fn slice_m3u8(manifest: &str, start_sec: f64) -> Option<(String, f64)> {
+    let lines: Vec<&str> = manifest.lines().collect();
+    let mut header = Vec::new();
+    let mut segments: Vec<(f64, Vec<&str>)> = Vec::new();
+    let mut trailing = Vec::new();
+
+    let mut i = 0usize;
+    while i < lines.len() && !lines[i].starts_with("#EXTINF:") {
+        header.push(lines[i]);
+        i += 1;
+    }
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let dur_str = rest.split(',').next().unwrap_or("0").trim();
+            let dur = dur_str.parse::<f64>().unwrap_or(0.0);
+            let mut seg_lines = vec![line];
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if next.starts_with("#EXTINF:") || next.starts_with("#EXT-X-ENDLIST") {
+                    break;
+                }
+                seg_lines.push(next);
+                i += 1;
+                if !next.trim().is_empty() && !next.starts_with('#') {
+                    break;
+                }
+            }
+            segments.push((dur, seg_lines));
+        } else {
+            trailing.push(line);
+            i += 1;
+        }
+    }
+
+    if segments.is_empty() {
+        return None;
+    }
+
+    let mut elapsed = 0.0f64;
+    let mut first_kept = None;
+    for (idx, (dur, _)) in segments.iter().enumerate() {
+        if elapsed + dur > start_sec {
+            first_kept = Some(idx);
+            break;
+        }
+        elapsed += dur;
+    }
+
+    let start_idx = first_kept?;
+    let remainder = (start_sec - elapsed).max(0.0);
+
+    let mut out = String::with_capacity(manifest.len());
+    for h in header {
+        out.push_str(h);
+        out.push('\n');
+    }
+    for (_, seg_lines) in &segments[start_idx..] {
+        for s in seg_lines {
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    for t in trailing {
+        out.push_str(t);
+        out.push('\n');
+    }
+    if !out.contains("#EXT-X-ENDLIST") {
+        out.push_str("#EXT-X-ENDLIST\n");
+    }
+
+    Some((out, remainder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slices_m3u8_preserving_map_and_remainder() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:10
+#EXT-X-MAP:URI=\"https://cdn/init.mp4\"
+#EXTINF:10.0,
+https://cdn/seg0.m4s
+#EXTINF:10.0,
+https://cdn/seg1.m4s
+#EXTINF:10.0,
+https://cdn/seg2.m4s
+#EXT-X-ENDLIST
+";
+        let (sliced, rem) = slice_m3u8(m3u8, 23.5).expect("slice");
+        assert!((rem - 3.5).abs() < 0.01);
+        assert!(sliced.contains("#EXT-X-MAP:URI=\"https://cdn/init.mp4\""));
+        assert!(!sliced.contains("seg0.m4s"));
+        assert!(!sliced.contains("seg1.m4s"));
+        assert!(sliced.contains("seg2.m4s"));
+        assert!(sliced.contains("#EXT-X-ENDLIST"));
+    }
+}

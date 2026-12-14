@@ -1,0 +1,14 @@
+/backend/target
+/extension/node_modules
+/extension/dist
+/dist
+/release-out
+*.mp3
+*.m4a
+*.log
+config.json
+custom_tracks.json
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

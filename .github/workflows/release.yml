@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Run unit tests
+        run: cargo test --manifest-path backend/Cargo.toml
+
+  build-extension:
+    name: Build Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Build uncensor.js
+        working-directory: extension
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-bundle
+          path: extension/dist/uncensor.js
+          if-no-files-found: error
+
+  build-packages:
+    name: Package (${{ matrix.name }})
+    needs: [test, build-extension]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: spicetify-uncensor-windows-x64.zip
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: spicetify-uncensor-linux-x64.tar.gz
+          - name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: spicetify-uncensor-macos-arm64.tar.gz
+          - name: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            archive: spicetify-uncensor-macos-x64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: ${{ matrix.target }}
+
+      - name: Build Rust release binary
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path backend/Cargo.toml
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-bundle
+          path: staged-ext
+
+      - name: Package Windows ZIP and Setup EXE
+        if: matrix.name == 'windows-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-assets", "pkg/dist", "pkg/assets", "pkg/scripts", "dist" | Out-Null
+
+          $binSrc = "backend/target/${{ matrix.target }}/release/spicetify-uncensor.exe"
+          Copy-Item $binSrc "pkg/dist/spicetify-uncensor.exe" -Force
+          Copy-Item "staged-ext/uncensor.js" "pkg/dist/uncensor.js" -Force
+          Copy-Item "assets/icon.ico" "pkg/assets/icon.ico" -Force
+          Copy-Item "assets/icon.png" "pkg/assets/icon.png" -Force
+          Copy-Item "scripts/install.ps1" "pkg/scripts/install.ps1" -Force
+          Copy-Item "README.md" "pkg/README.md" -Force
+          Copy-Item "LICENSE" "pkg/LICENSE" -Force
+
+          Compress-Archive -Path "pkg/*" -DestinationPath "release-assets/${{ matrix.archive }}" -Force
+
+          Copy-Item $binSrc "dist/spicetify-uncensor.exe" -Force
+          Copy-Item "staged-ext/uncensor.js" "dist/uncensor.js" -Force
+
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          $ver = "0.1.0"
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+              $ver = "${{ github.ref_name }}".TrimStart("v")
+          }
+          & $iscc "/DMyAppVersion=$ver" "scripts/installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          Copy-Item "release-out/SpicetifyUncensor-Setup-windows-x64.exe" "release-assets/SpicetifyUncensor-Setup-windows-x64.exe" -Force
+
+      - name: Package Unix Archive
+        if: matrix.name != 'windows-x64'
+        shell: bash
+        run: |
+          mkdir -p release-assets pkg/spicetify-uncensor/dist pkg/spicetify-uncensor/assets pkg/spicetify-uncensor/scripts
+          cp "backend/target/${{ matrix.target }}/release/spicetify-uncensor" pkg/spicetify-uncensor/dist/spicetify-uncensor
+          chmod +x pkg/spicetify-uncensor/dist/spicetify-uncensor
+          cp staged-ext/uncensor.js pkg/spicetify-uncensor/dist/uncensor.js
+          cp assets/icon.png pkg/spicetify-uncensor/assets/icon.png
+          cp assets/icon.ico pkg/spicetify-uncensor/assets/icon.ico
+          cp scripts/install.sh pkg/spicetify-uncensor/scripts/install.sh
+          chmod +x pkg/spicetify-uncensor/scripts/install.sh
+          cp README.md pkg/spicetify-uncensor/README.md
+          cp LICENSE pkg/spicetify-uncensor/LICENSE
+
+          tar -czf "release-assets/${{ matrix.archive }}" -C pkg spicetify-uncensor
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-packages]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Prepare Release Metadata
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "name=Spicetify Uncensor ${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "generate_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest "$GITHUB_SHA"
+            git push -f origin latest
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+            echo "name=Spicetify Uncensor (Latest Build)" >> "$GITHUB_OUTPUT"
+            echo "generate_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create / Update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          make_latest: true
+          generate_release_notes: ${{ steps.meta.outputs.generate_notes }}
+          body: |
+            Автоматическая сборка из коммита `${{ github.sha }}`.
+
+            ### Скачать и установить
+            - **Windows (установщик):** `SpicetifyUncensor-Setup-windows-x64.exe` — мастер установки с выбором автозапуска и автоматическим применением в Spicetify.
+            - **Windows (архив):** `spicetify-uncensor-windows-x64.zip` — распаковать и запустить `.\scripts\install.ps1` (или `-NoAutostart`).
+            - **Linux (x64):** `spicetify-uncensor-linux-x64.tar.gz` — распаковать и выполнить `./scripts/install.sh` (или `--no-autostart`).
+            - **macOS (Apple Silicon / Intel):** `spicetify-uncensor-macos-arm64.tar.gz` / `spicetify-uncensor-macos-x64.tar.gz` — распаковать и выполнить `./scripts/install.sh` (или `--no-autostart`).
+          files: release-assets/*
