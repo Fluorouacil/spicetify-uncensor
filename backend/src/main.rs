@@ -9,6 +9,7 @@ mod logging;
 mod loudness;
 mod matcher;
 mod overrides;
+mod proxy;
 mod routes;
 mod soundcloud;
 mod streamer;
@@ -27,12 +28,11 @@ use downloader::Downloader;
 use hls_proxy::HlsProxy;
 use loudness::LoudnessAnalyzer;
 use overrides::{ExcludedTrackList, TrackOverrideList};
-use reqwest::Client;
+use proxy::ProxyManager;
 use routes::AppState;
 use soundcloud::SoundCloudClient;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 use streamer::Streamer;
 use tokio::sync::{watch, Mutex};
 use tower_http::cors::{Any, CorsLayer};
@@ -51,14 +51,16 @@ async fn main() {
         );
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("spicetify-uncensor/0.1")
-        .build()
-        .expect("failed to build HTTP client");
+    let proxy = Arc::new(ProxyManager::load(
+        config.proxy_settings_path.clone(),
+        config.proxy.clone(),
+    ));
+    if let Some(p) = proxy.get_url().await {
+        info!("using outbound proxy: {p}");
+    }
 
     let db = Arc::new(TrackDatabase::new(
-        client.clone(),
+        proxy.clone(),
         config.data_url.clone(),
         config.db_cache_path.clone(),
     ));
@@ -72,11 +74,11 @@ async fn main() {
     }
     db.clone().spawn_refresh_task(config.refresh_interval_secs);
 
-    let sc = Arc::new(SoundCloudClient::new());
+    let sc = Arc::new(SoundCloudClient::new(proxy.clone()));
     sc.clone().spawn_warmup();
 
-    let downloader = Arc::new(Downloader::new(config.clone(), client.clone()));
-    let streamer = Arc::new(Streamer::new(config.clone(), sc.clone()));
+    let downloader = Arc::new(Downloader::new(config.clone(), proxy.clone()));
+    let streamer = Arc::new(Streamer::new(config.clone(), sc.clone(), proxy.clone()));
     let hls = Arc::new(HlsProxy::new(sc.clone()));
     let loudness = Arc::new(LoudnessAnalyzer::new(
         config.ffmpeg_path.clone(),
@@ -119,7 +121,7 @@ async fn main() {
         custom,
         excluded,
         overrides,
-        http_client: client,
+        proxy,
         update_cache: Arc::new(Mutex::new(None)),
         shutdown_tx,
     };

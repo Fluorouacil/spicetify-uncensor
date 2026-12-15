@@ -1,4 +1,6 @@
 use crate::config::Config;
+use crate::hls_proxy::extract_first_variant_url;
+use crate::proxy::ProxyManager;
 use crate::soundcloud::SoundCloudClient;
 use bytes::Bytes;
 use futures_core::Stream;
@@ -43,16 +45,18 @@ impl Stream for ChildAudioStream {
 pub struct Streamer {
     config: Arc<Config>,
     sc: Arc<SoundCloudClient>,
+    proxy: Arc<ProxyManager>,
     cache: Mutex<HashMap<String, ResolvedStream>>,
     m3u8_cache: Mutex<HashMap<String, (String, Instant)>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Streamer {
-    pub fn new(config: Arc<Config>, sc: Arc<SoundCloudClient>) -> Self {
+    pub fn new(config: Arc<Config>, sc: Arc<SoundCloudClient>, proxy: Arc<ProxyManager>) -> Self {
         Self {
             config,
             sc,
+            proxy,
             cache: Mutex::new(HashMap::new()),
             m3u8_cache: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
@@ -125,7 +129,78 @@ impl Streamer {
 
     pub async fn open_preview_stream(&self, permalink_url: &str) -> Result<ChildAudioStream, String> {
         let resolved = self.sc.resolve_by_url(permalink_url).await?;
-        self.spawn_ffmpeg_stream(&resolved, 0.0, None, Some(25.0)).await
+        let mut cmd = Command::new(&self.config.ffmpeg_path);
+        cmd.arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .arg("-probesize")
+            .arg("65536")
+            .arg("-analyzeduration")
+            .arg("500000")
+            .arg("-i")
+            .arg("pipe:0")
+            .arg("-t")
+            .arg("25.0")
+            .arg("-vn")
+            .arg("-f")
+            .arg("mp3")
+            .arg("-b:a")
+            .arg("128k")
+            .arg("pipe:1");
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", self.config.ffmpeg_path))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg stdin was not piped".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
+
+        let sc = self.sc.clone();
+        tokio::spawn(async move {
+            if resolved.url.contains(".m3u8") {
+                if let Ok(urls) = collect_preview_hls_urls(&sc, &resolved.url).await {
+                    for url in urls {
+                        let Ok((bytes, _)) = sc.fetch_bytes(&url).await else {
+                            break;
+                        };
+                        if stdin.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            } else if let Ok(mut resp) = sc
+                .proxy_stream(&resolved.url, None, &resolved.http_headers)
+                .await
+            {
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if stdin.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        Ok(ChildAudioStream {
+            _child: child,
+            inner: ReaderStream::new(stdout),
+        })
     }
 
     pub async fn open_live_stream(
@@ -233,6 +308,13 @@ impl Streamer {
             .arg(if max_duration_sec.is_some() { "128k" } else { "192k" })
             .arg("pipe:1");
 
+        if let Some(proxy_url) = self.proxy.effective_url().await {
+            if proxy_url.starts_with("http://") || proxy_url.starts_with("https://") {
+                cmd.env("http_proxy", &proxy_url)
+                    .env("https_proxy", &proxy_url);
+            }
+        }
+
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -323,6 +405,49 @@ impl Streamer {
             }
         }
     }
+}
+
+async fn collect_preview_hls_urls(
+    sc: &SoundCloudClient,
+    manifest_url: &str,
+) -> Result<Vec<String>, String> {
+    let mut raw = sc.fetch_text(manifest_url).await?;
+    if !raw.contains("#EXTINF:") && raw.contains("#EXT-X-STREAM-INF") {
+        if let Some(variant) = extract_first_variant_url(&raw) {
+            raw = sc.fetch_text(&variant).await?;
+        }
+    }
+
+    let mut urls = Vec::new();
+    let mut accumulated_sec = 0.0f64;
+    let mut current_seg_dur = 0.0f64;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXT-X-MAP:") {
+            if let Some((_, rest)) = line.split_once("URI=\"") {
+                if let Some((uri, _)) = rest.split_once('"') {
+                    urls.push(uri.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
+            current_seg_dur = rest
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(5.0);
+        } else if !trimmed.starts_with('#')
+            && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        {
+            urls.push(trimmed.to_string());
+            accumulated_sec += current_seg_dur.max(1.0);
+            if accumulated_sec >= 35.0 {
+                break;
+            }
+        }
+    }
+
+    Ok(urls)
 }
 
 fn slice_m3u8(manifest: &str, start_sec: f64) -> Option<(String, f64)> {

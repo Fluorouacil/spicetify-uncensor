@@ -140,6 +140,17 @@ export interface UpdateInfo {
   release_url: string | null;
 }
 
+export interface ProxySettingsResponse {
+  proxy: string | null;
+}
+
+export interface ProxyTestResponse {
+  ok: boolean;
+  status?: number | null;
+  latency_ms: number;
+  error?: string | null;
+}
+
 async function readErrorMessage(res: Response): Promise<string> {
   let message = `HTTP ${res.status}`;
   try {
@@ -441,4 +452,32 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
   } catch {
     return null;
   }
+}
+
+export async function getProxySettings(): Promise<ProxySettingsResponse> {
+  const res = await fetch(`${getBackendBaseUrl()}/settings/proxy`);
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as ProxySettingsResponse;
+}
+
+export async function setProxySettings(
+  proxy: string | null
+): Promise<{ proxy: string | null; applied: boolean }> {
+  const res = await fetch(`${getBackendBaseUrl()}/settings/proxy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proxy }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as { proxy: string | null; applied: boolean };
+}
+
+export async function testProxySettings(proxy: string | null): Promise<ProxyTestResponse> {
+  const res = await fetch(`${getBackendBaseUrl()}/settings/proxy/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ proxy }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as ProxyTestResponse;
 }

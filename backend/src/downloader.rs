@@ -2,12 +2,12 @@ use crate::config::Config;
 use crate::matcher::{
     exact_track_matches, has_uncensored_tag, sanitize_filename, uncensored_reupload_matches,
 };
+use crate::proxy::ProxyManager;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag};
-use reqwest::Client;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -94,15 +94,15 @@ pub struct DownloadRequest {
 
 pub struct Downloader {
     config: Arc<Config>,
-    client: Client,
+    proxy: Arc<ProxyManager>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Downloader {
-    pub fn new(config: Arc<Config>, client: Client) -> Self {
+    pub fn new(config: Arc<Config>, proxy: Arc<ProxyManager>) -> Self {
         Self {
             config,
-            client,
+            proxy,
             locks: Mutex::new(HashMap::new()),
         }
     }
@@ -135,15 +135,23 @@ impl Downloader {
 
         let mut downloaded = false;
         let mut tried_urls = HashSet::new();
+        let proxy_url = self.proxy.effective_url().await;
         let primary_query = format!("scsearch20:{} - {}", req.artist.trim(), req.title.trim());
 
-        let mut last_err = match search_soundcloud_candidates(&self.config.yt_dlp_path, &primary_query).await {
+        let mut last_err = match search_soundcloud_candidates(
+            &self.config.yt_dlp_path,
+            &primary_query,
+            proxy_url.as_deref(),
+        )
+        .await
+        {
             Ok(candidates) => {
                 self.try_download_candidates(
                     &candidates,
                     &req,
                     &temp_template,
                     &temp_audio,
+                    proxy_url.as_deref(),
                     &mut tried_urls,
                     &mut downloaded,
                 )
@@ -167,8 +175,8 @@ impl Downloader {
                 req.title.trim()
             );
             let (res_a, res_b) = tokio::join!(
-                search_soundcloud_candidates(&self.config.yt_dlp_path, &q_unc),
-                search_soundcloud_candidates(&self.config.yt_dlp_path, &q_rus),
+                search_soundcloud_candidates(&self.config.yt_dlp_path, &q_unc, proxy_url.as_deref()),
+                search_soundcloud_candidates(&self.config.yt_dlp_path, &q_rus, proxy_url.as_deref()),
             );
 
             let mut secondary = Vec::new();
@@ -186,6 +194,7 @@ impl Downloader {
                         &req,
                         &temp_template,
                         &temp_audio,
+                        proxy_url.as_deref(),
                         &mut tried_urls,
                         &mut downloaded,
                     )
@@ -243,6 +252,7 @@ impl Downloader {
         req: &DownloadRequest,
         temp_template: &Path,
         temp_audio: &Path,
+        proxy_url: Option<&str>,
         tried_urls: &mut HashSet<String>,
         downloaded: &mut bool,
     ) -> Option<String> {
@@ -262,7 +272,7 @@ impl Downloader {
                     best.uploader.as_deref().unwrap_or("unknown"),
                     best.view_count.unwrap_or(0)
                 );
-                match self.run_yt_dlp(target_url, temp_template).await {
+                match self.run_yt_dlp(target_url, temp_template, proxy_url).await {
                     Ok(()) if temp_audio.is_file() => {
                         *downloaded = true;
                         return None;
@@ -281,7 +291,12 @@ impl Downloader {
         last_err
     }
 
-    async fn run_yt_dlp(&self, search_query: &str, output_template: &Path) -> Result<(), String> {
+    async fn run_yt_dlp(
+        &self,
+        search_query: &str,
+        output_template: &Path,
+        proxy_url: Option<&str>,
+    ) -> Result<(), String> {
         let mut cmd = Command::new(&self.config.yt_dlp_path);
         cmd.arg("--no-playlist")
             .arg("--extract-audio")
@@ -293,6 +308,10 @@ impl Downloader {
             .arg("--quiet")
             .arg("-o")
             .arg(output_template);
+
+        if let Some(p) = proxy_url {
+            cmd.arg("--proxy").arg(p);
+        }
 
         if let Some(parent) = Path::new(&self.config.ffmpeg_path).parent() {
             if !parent.as_os_str().is_empty() {
@@ -329,7 +348,7 @@ impl Downloader {
     }
 
     async fn fetch_cover(&self, url: &str) -> Option<Vec<u8>> {
-        let resp = self.client.get(url).send().await.ok()?;
+        let resp = self.proxy.general_client().await.get(url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -340,14 +359,20 @@ impl Downloader {
 pub(crate) async fn search_soundcloud_candidates(
     yt_dlp_path: &str,
     query: &str,
+    proxy_url: Option<&str>,
 ) -> Result<Vec<SoundCloudCandidate>, String> {
     let mut cmd = Command::new(yt_dlp_path);
     cmd.arg("--dump-json")
         .arg("--flat-playlist")
         .arg("--no-warnings")
         .arg("--quiet")
-        .arg("--ignore-errors")
-        .arg(query);
+        .arg("--ignore-errors");
+
+    if let Some(p) = proxy_url {
+        cmd.arg("--proxy").arg(p);
+    }
+
+    cmd.arg(query);
 
     #[cfg(windows)]
     {

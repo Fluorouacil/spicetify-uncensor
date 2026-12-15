@@ -1,11 +1,9 @@
 use crate::matcher::{exact_track_matches, has_uncensored_tag, uncensored_reupload_matches};
+use crate::proxy::{ProxyManager, CHROME_UA};
 use crate::streamer::ResolvedStream;
 use bytes::Bytes;
-use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, RANGE, REFERER,
-    USER_AGENT,
-};
-use reqwest::{Client, Response as ReqwestResponse, StatusCode};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, ORIGIN, RANGE, REFERER};
+use reqwest::{Response as ReqwestResponse, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,8 +11,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
-const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-const SEC_CH_UA: &str = "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\"";
 const SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone)]
@@ -25,36 +21,22 @@ struct ScSession {
 }
 
 pub struct SoundCloudClient {
-    client: Client,
+    proxy: Arc<ProxyManager>,
     session: RwLock<Option<ScSession>>,
     refresh_lock: Mutex<()>,
 }
 
 impl SoundCloudClient {
-    pub fn new() -> Self {
-        let mut defaults = HeaderMap::new();
-        defaults.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
-        defaults.insert(
-            ACCEPT_LANGUAGE,
-            HeaderValue::from_static("ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"),
-        );
-        defaults.insert("Sec-Ch-Ua", HeaderValue::from_static(SEC_CH_UA));
-        defaults.insert("Sec-Ch-Ua-Mobile", HeaderValue::from_static("?0"));
-        defaults.insert("Sec-Ch-Ua-Platform", HeaderValue::from_static("\"Windows\""));
-
-        let client = Client::builder()
-            .default_headers(defaults)
-            .gzip(true)
-            .deflate(true)
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("failed to build SoundCloud HTTP client");
-
+    pub fn new(proxy: Arc<ProxyManager>) -> Self {
         Self {
-            client,
+            proxy,
             session: RwLock::new(None),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    pub async fn clear_session(&self) {
+        *self.session.write().await = None;
     }
 
     pub fn spawn_warmup(self: Arc<Self>) {
@@ -73,7 +55,9 @@ impl SoundCloudClient {
 
     pub async fn fetch_text(&self, url: &str) -> Result<String, String> {
         let resp = self
-            .client
+            .proxy
+            .sc_client()
+            .await
             .get(url)
             .header(ACCEPT, "*/*")
             .header(ORIGIN, "https://soundcloud.com")
@@ -96,7 +80,9 @@ impl SoundCloudClient {
 
     pub async fn fetch_bytes(&self, url: &str) -> Result<(Bytes, Option<String>), String> {
         let resp = self
-            .client
+            .proxy
+            .sc_client()
+            .await
             .get(url)
             .header(ACCEPT, "*/*")
             .header(ORIGIN, "https://soundcloud.com")
@@ -132,7 +118,8 @@ impl SoundCloudClient {
         range: Option<&str>,
         extra_headers: &HashMap<String, String>,
     ) -> Result<ReqwestResponse, String> {
-        let mut req = self.client.get(url).header(ACCEPT, "*/*");
+        let client = self.proxy.sc_client().await;
+        let mut req = client.get(url).header(ACCEPT, "*/*");
 
         if let Some(r) = range {
             req = req.header(RANGE, r);
@@ -431,8 +418,8 @@ impl SoundCloudClient {
     }
 
     async fn fetch_session(&self) -> Result<ScSession, String> {
-        let html_resp = self
-            .client
+        let client = self.proxy.sc_client().await;
+        let html_resp = client
             .get("https://soundcloud.com")
             .header(
                 ACCEPT,
@@ -463,8 +450,7 @@ impl SoundCloudClient {
         }
 
         for script_url in scripts.into_iter().rev() {
-            let Ok(resp) = self
-                .client
+            let Ok(resp) = client
                 .get(&script_url)
                 .header(ACCEPT, "*/*")
                 .header(REFERER, "https://soundcloud.com/")
@@ -499,8 +485,8 @@ impl SoundCloudClient {
         query: &str,
         session: &ScSession,
     ) -> Result<Vec<ScTrack>, SearchErr> {
-        let mut req = self
-            .client
+        let client = self.proxy.sc_client().await;
+        let mut req = client
             .get("https://api-v2.soundcloud.com/search/tracks")
             .query(&[
                 ("q", query),
@@ -550,8 +536,8 @@ impl SoundCloudClient {
         permalink_url: &str,
         session: &ScSession,
     ) -> Result<ScTrack, SearchErr> {
-        let mut req = self
-            .client
+        let client = self.proxy.sc_client().await;
+        let mut req = client
             .get("https://api-v2.soundcloud.com/resolve")
             .query(&[
                 ("url", permalink_url),
@@ -597,7 +583,8 @@ impl SoundCloudClient {
         track_auth: Option<&str>,
         session: &ScSession,
     ) -> Result<String, SearchErr> {
-        let mut req = self.client.get(url).query(&[
+        let client = self.proxy.sc_client().await;
+        let mut req = client.get(url).query(&[
             ("client_id", session.client_id.as_str()),
             ("app_locale", "en"),
         ]);

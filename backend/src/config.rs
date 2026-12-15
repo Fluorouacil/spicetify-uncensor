@@ -23,6 +23,8 @@ pub struct Config {
     pub disk_cache_max_mb: u64,
     pub log_path: PathBuf,
     pub tray_enabled: bool,
+    pub proxy: Option<String>,
+    pub proxy_settings_path: PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -45,6 +47,8 @@ struct FileConfig {
     disk_cache_max_mb: Option<u64>,
     log_path: Option<PathBuf>,
     tray_enabled: Option<bool>,
+    proxy: Option<String>,
+    proxy_settings_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -127,6 +131,16 @@ impl Config {
             .or(file_cfg.tray_enabled)
             .unwrap_or(true);
 
+        let proxy = env_non_empty("UNCENSOR_PROXY")
+            .or(file_cfg.proxy)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let proxy_settings_path = env_non_empty("UNCENSOR_PROXY_SETTINGS_PATH")
+            .map(PathBuf::from)
+            .or(file_cfg.proxy_settings_path)
+            .unwrap_or_else(|| default_exe_sibling("proxy_settings.json"));
+
         Self {
             host,
             port,
@@ -145,6 +159,8 @@ impl Config {
             disk_cache_max_mb,
             log_path,
             tray_enabled,
+            proxy,
+            proxy_settings_path,
         }
     }
 }

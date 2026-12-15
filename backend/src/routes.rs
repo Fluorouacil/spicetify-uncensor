@@ -9,6 +9,7 @@ use crate::overrides::{
     is_valid_soundcloud_url, ExcludedTrackDto, ExcludedTrackList, TrackOverrideDto,
     TrackOverrideList,
 };
+use crate::proxy::{ProxyManager, ProxyTestResponse};
 use crate::soundcloud::{ScCandidateDto, SoundCloudClient};
 use crate::streamer::Streamer;
 use crate::track_cache::{parse_byte_range, stream_entry, CacheStats, TrackCache, TrackCacheStatus};
@@ -19,7 +20,6 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,7 +49,7 @@ pub struct AppState {
     pub custom: Arc<CustomTrackList>,
     pub excluded: Arc<ExcludedTrackList>,
     pub overrides: Arc<TrackOverrideList>,
-    pub http_client: Client,
+    pub proxy: Arc<ProxyManager>,
     pub update_cache: Arc<Mutex<Option<(UpdateInfo, Instant)>>>,
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -78,6 +78,8 @@ pub fn router(state: AppState) -> Router {
         .route("/cache/clear", post(clear_cache))
         .route("/logs", get(get_logs))
         .route("/update", get(check_update))
+        .route("/settings/proxy", get(get_proxy_settings).post(set_proxy_settings))
+        .route("/settings/proxy/test", post(test_proxy_settings))
         .route("/shutdown", post(shutdown))
         .with_state(state)
 }
@@ -998,7 +1000,9 @@ async fn check_update(State(state): State<AppState>) -> Json<UpdateInfo> {
     };
 
     if let Ok(resp) = state
-        .http_client
+        .proxy
+        .general_client()
+        .await
         .get("https://api.github.com/repos/Fluorouacil/spicetify-uncensor/releases/latest")
         .header(header::ACCEPT, "application/vnd.github+json")
         .send()
@@ -1038,6 +1042,69 @@ fn is_newer_semver(candidate: &str, current: &str) -> bool {
         (Some(c), Some(cur)) => c > cur,
         _ => false,
     }
+}
+
+#[derive(Deserialize)]
+struct ProxyPayload {
+    proxy: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProxySettingsResponse {
+    proxy: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProxySetResponse {
+    proxy: Option<String>,
+    applied: bool,
+}
+
+async fn get_proxy_settings(State(state): State<AppState>) -> Json<ProxySettingsResponse> {
+    Json(ProxySettingsResponse {
+        proxy: state.proxy.get_url().await,
+    })
+}
+
+async fn set_proxy_settings(
+    State(state): State<AppState>,
+    Json(payload): Json<ProxyPayload>,
+) -> Result<Json<ProxySetResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let saved = state
+        .proxy
+        .set_proxy(payload.proxy)
+        .await
+        .map_err(|err| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: err })))?;
+
+    state.sc.clear_session().await;
+    state.streamer.clear_cache().await;
+    state.sc.clone().spawn_warmup();
+
+    if state.db.len().await == 0 {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let _ = db.refresh(false).await;
+        });
+    }
+
+    info!(
+        "proxy updated: {}",
+        saved.as_deref().unwrap_or("direct (disabled)")
+    );
+
+    Ok(Json(ProxySetResponse {
+        proxy: saved,
+        applied: true,
+    }))
+}
+
+async fn test_proxy_settings(
+    Json(payload): Json<ProxyPayload>,
+) -> Result<Json<ProxyTestResponse>, (StatusCode, Json<ErrorResponse>)> {
+    ProxyManager::test_proxy(payload.proxy)
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: err })))
 }
 
 #[derive(Serialize)]

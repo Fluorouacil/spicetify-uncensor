@@ -5,6 +5,7 @@ import {
   fetchLogs,
   getBackendBaseUrl,
   getCandidatePreviewUrl,
+  getProxySettings,
   listCustomTracks,
   listExcludedTracks,
   listOverrides,
@@ -16,6 +17,8 @@ import {
   ScCandidate,
   searchCandidates,
   setBackendBaseUrl,
+  setProxySettings,
+  testProxySettings,
 } from "../api";
 import { TrackInfo, UncensorPlayer } from "../player";
 
@@ -300,6 +303,131 @@ function renderGeneralTab(container: HTMLElement, player: UncensorPlayer): void 
   urlRow.append(urlInput, saveUrlBtn, resetUrlBtn);
   netSec.append(netTitle, urlRow, urlStatus);
   container.appendChild(netSec);
+
+  // Outbound Proxy (HTTP / HTTPS / SOCKS5)
+  const proxySec = document.createElement("div");
+  proxySec.className = "uncensor-section";
+  const proxyTitle = document.createElement("div");
+  proxyTitle.innerHTML =
+    `<div class="uncensor-label">Прокси для запросов (HTTP / SOCKS5)</div>` +
+    `<div class="uncensor-hint">Например: socks5://127.0.0.1:1080, http://127.0.0.1:8080 или socks5://user:pass@host:port</div>`;
+
+  const proxyRow = document.createElement("div");
+  proxyRow.className = "uncensor-row";
+
+  const proxyInput = document.createElement("input");
+  proxyInput.type = "text";
+  proxyInput.className = "uncensor-input";
+  proxyInput.placeholder = "socks5://127.0.0.1:1080 или http://127.0.0.1:8080";
+  proxyInput.autocomplete = "off";
+  proxyInput.spellcheck = false;
+
+  const saveProxyBtn = document.createElement("button");
+  saveProxyBtn.type = "button";
+  saveProxyBtn.className = "uncensor-btn";
+  saveProxyBtn.textContent = "Сохранить";
+
+  const testProxyBtn = document.createElement("button");
+  testProxyBtn.type = "button";
+  testProxyBtn.className = "uncensor-btn uncensor-btn-secondary";
+  testProxyBtn.textContent = "Проверить";
+
+  const clearProxyBtn = document.createElement("button");
+  clearProxyBtn.type = "button";
+  clearProxyBtn.className = "uncensor-btn uncensor-btn-danger";
+  clearProxyBtn.textContent = "Отключить";
+
+  const proxyStatus = document.createElement("div");
+  proxyStatus.className = "uncensor-hint";
+  proxyStatus.textContent = "Загрузка настроек прокси...";
+
+  const setProxyBusy = (busy: boolean) => {
+    saveProxyBtn.disabled = busy;
+    testProxyBtn.disabled = busy;
+    clearProxyBtn.disabled = busy;
+  };
+
+  void getProxySettings()
+    .then((res) => {
+      if (!container.isConnected) return;
+      proxyInput.value = res.proxy ?? "";
+      proxyStatus.textContent = res.proxy
+        ? `Активен прокси: ${res.proxy}`
+        : "Прокси отключён (прямое подключение).";
+    })
+    .catch(() => {
+      if (!container.isConnected) return;
+      proxyStatus.textContent = "Не удалось получить настройки прокси от бэкенда.";
+    });
+
+  saveProxyBtn.addEventListener("click", () => {
+    setProxyBusy(true);
+    const val = proxyInput.value.trim();
+    void setProxySettings(val.length > 0 ? val : null)
+      .then((res) => {
+        if (!container.isConnected) return;
+        proxyInput.value = res.proxy ?? "";
+        proxyStatus.textContent = res.proxy
+          ? `Сохранено и применено: ${res.proxy}`
+          : "Прокси отключён (прямое подключение).";
+        Spicetify.showNotification(
+          res.proxy ? `Прокси применён: ${res.proxy}` : "Прокси отключён"
+        );
+      })
+      .catch((err) => {
+        if (!container.isConnected) return;
+        proxyStatus.textContent = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        if (container.isConnected) setProxyBusy(false);
+      });
+  });
+
+  testProxyBtn.addEventListener("click", () => {
+    setProxyBusy(true);
+    proxyStatus.textContent = "Проверка подключения к SoundCloud...";
+    const val = proxyInput.value.trim();
+    void testProxySettings(val.length > 0 ? val : null)
+      .then((res) => {
+        if (!container.isConnected) return;
+        if (res.ok) {
+          proxyStatus.textContent = `Подключение успешно (HTTP ${res.status ?? 200}, ${res.latency_ms} мс).`;
+        } else {
+          proxyStatus.textContent = `Ошибка проверки (${res.latency_ms} мс): ${
+            res.error ?? "неизвестная ошибка"
+          }`;
+        }
+      })
+      .catch((err) => {
+        if (!container.isConnected) return;
+        proxyStatus.textContent = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        if (container.isConnected) setProxyBusy(false);
+      });
+  });
+
+  clearProxyBtn.addEventListener("click", () => {
+    setProxyBusy(true);
+    void setProxySettings(null)
+      .then(() => {
+        if (!container.isConnected) return;
+        proxyInput.value = "";
+        proxyStatus.textContent = "Прокси отключён (прямое подключение).";
+        Spicetify.showNotification("Прокси отключён");
+      })
+      .catch((err) => {
+        if (!container.isConnected) return;
+        proxyStatus.textContent = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        if (container.isConnected) setProxyBusy(false);
+      });
+  });
+
+  proxyRow.append(proxyInput, saveProxyBtn, testProxyBtn, clearProxyBtn);
+  proxySec.append(proxyTitle, proxyRow, proxyStatus);
+  container.appendChild(proxySec);
 }
 
 async function renderListsTab(container: HTMLElement, player: UncensorPlayer): Promise<void> {

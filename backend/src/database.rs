@@ -1,6 +1,7 @@
 use crate::matcher::{entry_matches_artist, normalize_artist, normalize_title, split_artists};
+use crate::proxy::ProxyManager;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use scraper::{Html, Selector};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,16 +53,16 @@ impl DbStore {
 
 pub struct TrackDatabase {
     store: RwLock<DbStore>,
-    client: Client,
+    proxy: Arc<ProxyManager>,
     data_url: String,
     cache_path: PathBuf,
 }
 
 impl TrackDatabase {
-    pub fn new(client: Client, data_url: String, cache_path: PathBuf) -> Self {
+    pub fn new(proxy: Arc<ProxyManager>, data_url: String, cache_path: PathBuf) -> Self {
         Self {
             store: RwLock::new(DbStore::default()),
-            client,
+            proxy,
             data_url,
             cache_path,
         }
@@ -97,7 +98,8 @@ impl TrackDatabase {
             }
         };
 
-        let mut req = self.client.get(&self.data_url);
+        let client = self.proxy.general_client().await;
+        let mut req = client.get(&self.data_url);
         if let Some(etag) = current_etag.as_deref() {
             req = req.header(IF_NONE_MATCH, etag);
         }
@@ -361,8 +363,9 @@ mod tests {
             .await
             .expect("persist db cache");
 
+        let proxy = Arc::new(ProxyManager::load(dir.join("proxy.json"), None));
         let db = TrackDatabase::new(
-            Client::new(),
+            proxy,
             "https://example.invalid/README.md".to_string(),
             cache_path.clone(),
         );

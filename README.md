@@ -140,6 +140,7 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 - **Кнопка настроек в верхней панели (или ПКМ по треку → `Uncensor` → `Настройки Uncensor...`):**
   - включение/отключение плагина и меток `[U]` в плейлистах;
   - точная подстройка сдвига громкости (`-12`…`+12 dB`);
+  - настройка и проверка **HTTP / HTTPS / SOCKS5 прокси** (`socks5://...`, `http://...`) прямо из интерфейса Spotify без перезапуска бэкенда;
   - просмотр и редактирование списков постоянной замены, исключений и привязок;
   - обновление базы, очистка RAM/диск-кэша и просмотр логов бэкенда.
 - **Контекстное меню трека (`Uncensor ▸`):**
@@ -174,6 +175,7 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 | `UNCENSOR_DISK_CACHE_MAX_MB` | `disk_cache_max_mb` | `512` | Лимит дискового кэша в МБ (0 = выкл.) |
 | `UNCENSOR_LOG_PATH` | `log_path` | `uncensor.log` рядом с exe | Путь к ротируемому файлу логов |
 | `UNCENSOR_TRAY` | `tray_enabled` | `true` | Иконка в системном трее Windows |
+| `UNCENSOR_PROXY` | `proxy` | нет | Исходящий HTTP / HTTPS / SOCKS5 прокси (`socks5://127.0.0.1:1080`, `http://user:pass@host:port`); переопределяется через UI в `proxy_settings.json` |
 
 ---
 
@@ -194,6 +196,7 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 | `GET /proxy`, `GET /live` | Range-проксирование progressive-потоков и резервное транскодирование в MP3 |
 | `POST /download`, `GET /stream` | Скачивание трека в `output_dir` с ID3-тегами (`lofty`) и отдача локального файла с `Range` |
 | `POST /db/refresh`, `POST /cache/clear` | Принудительное обновление базы и полная очистка RAM/диск-кэша |
+| `GET/POST /settings/proxy`, `POST /settings/proxy/test` | Получение, сохранение и проверка HTTP / HTTPS / SOCKS5 прокси на лету |
 | `GET /logs`, `GET /update`, `POST /shutdown` | Хвост ротируемых логов, проверка обновлений на GitHub и корректное завершение сервера |
 
 ---
@@ -219,6 +222,7 @@ SpicetifyUncensor/
 │       ├── database.rs       # O(1) индекс FckCensorData, ETag и офлайн-кэш на диске
 │       ├── custom_list.rs    # Персистентный список пользовательских треков
 │       ├── overrides.rs      # Списки исключений и ручных SoundCloud-привязок
+│       ├── proxy.rs          # Менеджер HTTP/SOCKS5 прокси (proxy_settings.json) и проверка связи
 │       ├── matcher.rs        # Нормализация, фонетическая транслитерация и анти-вариант фильтр
 │       ├── soundcloud.rs     # Прямой SoundCloud API v2 клиент, фильтр длительности и анти-DRM
 │       ├── hls_proxy.rs      # HLS-прокси и 32 MiB RAM-кэш сегментов
