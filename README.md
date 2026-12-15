@@ -1,9 +1,21 @@
 <p align="center">
-  <img src="assets/icon.png" width="128" alt="spicetify-uncensor" />
+  <img src="assets/icon.png" width="128" alt="Spicetify Uncensor — плагин для прослушивания треков без цензуры в Spotify через SoundCloud" />
 </p>
 
 <h1 align="center">spicetify-uncensor</h1>
 
+<p align="center"><strong>Убрать цензуру в Spotify на лету · Live uncensored Spotify tracks via SoundCloud</strong></p>
+
+<p align="center">
+  <a href="#возможности">Возможности</a> ·
+  <a href="#как-это-работает">Как это работает</a> ·
+  <a href="#установка-из-готового-релиза-рекомендуется">Установка</a> ·
+  <a href="#использование">Использование</a> ·
+  <a href="#частые-вопросы-faq">FAQ</a> ·
+  <a href="#english-overview">English</a>
+</p>
+
+[![Website](https://img.shields.io/badge/Website-GitHub%20Pages-1DB954?logo=githubpages)](https://fluorouacil.github.io/spicetify-uncensor/)
 [![CI](https://github.com/Fluorouacil/spicetify-uncensor/actions/workflows/ci.yml/badge.svg)](https://github.com/Fluorouacil/spicetify-uncensor/actions/workflows/ci.yml)
 [![Release](https://github.com/Fluorouacil/spicetify-uncensor/actions/workflows/release.yml/badge.svg)](https://github.com/Fluorouacil/spicetify-uncensor/actions/workflows/release.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/Fluorouacil/spicetify-uncensor?include_prereleases&label=Download)](https://github.com/Fluorouacil/spicetify-uncensor/releases/latest)
@@ -13,7 +25,9 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)](#установка-из-готового-релиза-рекомендуется)
 [![License: MIT](https://img.shields.io/badge/License-MIT-brightgreen.svg)](LICENSE)
 
-Плагин для **Spicetify** с лёгким локальным **Rust-бэкендом**, который на лету определяет зацензуренные треки в Spotify и бесшовно подменяет аудиопоток оригинальной версией с **SoundCloud** — без скачивания файлов на диск, с умным LRU-кэшем в RAM и на диске, точной нормализацией громкости, кроссфейдом и удобным интерфейсом прямо внутри Spotify.
+Плагин для **Spicetify** с лёгким локальным **Rust-бэкендом** для Windows и Linux, который позволяет **убрать цензуру в Spotify** на лету: автоматически определяет зацензуренные треки и бесшовно включает оригинальные версии с **SoundCloud** без скачивания файлов на диск — с умным LRU-кэшем в RAM и на диске, точной нормализацией громкости, кроссфейдом и удобным интерфейсом прямо внутри клиента Spotify.
+
+> 🌐 **[Страница проекта и документация → fluorouacil.github.io/spicetify-uncensor](https://fluorouacil.github.io/spicetify-uncensor/)**
 
 ---
 
@@ -286,10 +300,38 @@ spicetify apply
 
 ---
 
+## Частые вопросы (FAQ)
+
+- **Как убрать цензуру в Spotify на Windows и Linux?**
+  Установите Spotify и [Spicetify](https://spicetify.app/), скачайте готовый установщик `SpicetifyUncensor-Setup-windows-x64.exe` (для Windows) или `spicetify-uncensor-linux-x64.tar.gz` со страницы [Releases](https://github.com/Fluorouacil/spicetify-uncensor/releases/latest) и запустите установку. После перезапуска Spotify треки из базы FckCensorData будут автоматически подменяться оригиналами с SoundCloud.
+- **Работает ли плагин через HTTP или SOCKS5 прокси без VPN на всю систему?**
+  Да. В окне настроек Uncensor прямо внутри Spotify можно указать `http://`, `https://` или `socks5://` прокси и проверить его работу кнопкой теста — настройки применяются к SoundCloud API, обновлению базы, `ffmpeg` и `yt-dlp` на лету без перезапуска бэкенда.
+- **Безопасно ли это для аккаунта Spotify?**
+  Расширение работает локально через официальный API Spicetify, не модифицирует учётную запись и не передаёт ваши данные третьим лицам — подмена аудиопотока происходит только в локальном клиенте.
+- **Что делать, если нужный трек не заменился или выбрался не тот перезалив?**
+  Нажмите ПКМ по треку → `Uncensor` → `Выбрать версию на SoundCloud...`, прослушайте кандидатов прямо в окне или вставьте свою ссылку `soundcloud.com/...` — привязка сохранится в `track_overrides.json`.
+- **Как добавить свой трек в замену или исключить трек из подмены?**
+  Используйте пункты контекстного меню `Всегда заменять` (`custom_tracks.json`) и `Не заменять (исключить)` (`excluded_tracks.json`) либо управляйте списками через окно настроек Uncensor.
+- **Нужно ли скачивать треки на диск и где хранится кэш?**
+  Нет, поток воспроизводится на лету через MediaSource (`audio/mpeg`) и RAM-кэш (`128 MiB` LRU). Дополнительно работает персистентный дисковый кэш (`512 MiB` LRU в папке `cache` рядом с программой) для мгновенной перемотки и повторного запуска; его можно отключить или очистить в настройках.
+
+---
+
 ## Ограничения
 
 - Источником замены выступает **только SoundCloud** (без fallback на YouTube).
 - Если правообладатель защитил трек на SoundCloud DRM-шифрованием (`cbc-encrypted-hls` / `ctr-encrypted-hls`), а перезаливов без DRM и без изменений скорости/тональности (`Speed Up`, `Slowed`, `Remix`, `Cover`) на SoundCloud нет, подмена не выполнится и воспроизведение останется на стороне Spotify (при желании можно вручную указать любую ссылку SoundCloud через окно выбора версии).
+
+---
+
+## English Overview
+
+**spicetify-uncensor** is an open-source [Spicetify](https://spicetify.app/) extension with a lightweight local **Rust / Axum** backend that detects censored tracks in Spotify and seamlessly replaces the audio stream with original uncensored versions from **SoundCloud** in real time.
+
+- **Zero-download streaming & caching:** Plays via native `MediaSource (audio/mpeg)` with a 128 MiB RAM + 512 MiB disk LRU cache and instant `HTTP 206 Range` seeking.
+- **Accurate Spotify loudness & transitions:** Mirrors Spotify's `-60 dB` logarithmic volume curve, respects `Quiet / Normal / Loud` normalization via `ffmpeg ebur128` LUFS analysis, supports dual-deck Crossfade & Gapless transitions, and pauses automatically on Spotify Connect remote devices.
+- **Smart SoundCloud matching & controls:** Filters DRM transcodings, checks `duration_ms`, performs Cyrillic/Latin transliteration, includes an in-Spotify `UNCENSORED` A/B toggle badge, playlist `[U]` tags, interactive SoundCloud version picker with audio preview, and built-in HTTP/HTTPS/SOCKS5 proxy settings.
+- **Quick download & docs:** [Project Page](https://fluorouacil.github.io/spicetify-uncensor/) · [Latest Releases (Windows & Linux)](https://github.com/Fluorouacil/spicetify-uncensor/releases/latest)
 
 ---
 

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Local Rust backend for spicetify-uncensor — live uncensored audio replacement for Spotify"
+repository = "https://github.com/Fluorouacil/spicetify-uncensor"
+homepage = "https://fluorouacil.github.io/spicetify-uncensor/"
+keywords = ["spotify", "spicetify", "soundcloud", "uncensor", "audio"]
+categories = ["multimedia::audio"]
 
 [dependencies]
 axum = "0.8"

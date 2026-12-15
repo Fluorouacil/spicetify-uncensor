@@ -2,6 +2,22 @@
   "name": "spicetify-uncensor-extension",
   "version": "0.1.0",
   "description": "Spicetify extension for live uncensored track replacement in Spotify",
+  "homepage": "https://fluorouacil.github.io/spicetify-uncensor/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fluorouacil/spicetify-uncensor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Fluorouacil/spicetify-uncensor/issues"
+  },
+  "keywords": [
+    "spicetify",
+    "spicetify-extension",
+    "spotify",
+    "uncensor",
+    "soundcloud",
+    "fckcensor"
+  ],
   "license": "MIT",
   "private": true,
   "scripts": {

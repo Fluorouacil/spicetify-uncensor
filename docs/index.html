@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d1113">
+  <title>Spicetify Uncensor — убрать цензуру в Spotify (треки без цензуры через SoundCloud)</title>
+  <meta name="description" content="Бесплатный плагин для Spicetify с локальным Rust-бэкендом: автоматически убирает цензуру в Spotify и включает оригинальные треки с SoundCloud без скачивания. Windows и Linux.">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <link rel="canonical" href="https://fluorouacil.github.io/spicetify-uncensor/">
+  <link rel="icon" type="image/png" href="icon.png">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="ru_RU">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta property="og:site_name" content="Spicetify Uncensor">
+  <meta property="og:title" content="Spicetify Uncensor — убрать цензуру в Spotify через SoundCloud">
+  <meta property="og:description" content="Бесплатный плагин для Spicetify с локальным Rust-бэкендом: автоматически убирает цензуру в Spotify и подменяет зацензуренные треки оригиналами с SoundCloud без скачивания.">
+  <meta property="og:url" content="https://fluorouacil.github.io/spicetify-uncensor/">
+  <meta property="og:image" content="https://fluorouacil.github.io/spicetify-uncensor/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Spicetify Uncensor — убрать цензуру в Spotify без скачивания треков через SoundCloud">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Spicetify Uncensor — треки без цензуры в Spotify через SoundCloud">
+  <meta name="twitter:description" content="Плагин для Spicetify и Rust-бэкенд: автоматическая подмена зацензуренных треков в Spotify оригиналами с SoundCloud, с кэшем, LUFS-нормализацией и кроссфейдом.">
+  <meta name="twitter:image" content="https://fluorouacil.github.io/spicetify-uncensor/social-preview.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Spicetify Uncensor",
+        "alternateName": ["spicetify-uncensor", "Spotify Uncensor"],
+        "description": "Бесплатный плагин для Spicetify с локальным Rust-бэкендом: автоматически убирает цензуру в Spotify и включает оригинальные треки с SoundCloud без скачивания на диск.",
+        "operatingSystem": "Windows 10, Windows 11, Linux",
+        "applicationCategory": "MultimediaApplication",
+        "softwareVersion": "0.1.0",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://fluorouacil.github.io/spicetify-uncensor/",
+        "downloadUrl": "https://github.com/Fluorouacil/spicetify-uncensor/releases/latest",
+        "codeRepository": "https://github.com/Fluorouacil/spicetify-uncensor",
+        "image": "https://fluorouacil.github.io/spicetify-uncensor/social-preview.png",
+        "author": {
+          "@type": "Person",
+          "name": "Fluorouacil",
+          "url": "https://github.com/Fluorouacil"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Как убрать цензуру в Spotify на Windows и Linux?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Установите Spotify и Spicetify, затем скачайте готовый установщик SpicetifyUncensor-Setup-windows-x64.exe (для Windows) или архив spicetify-uncensor-linux-x64.tar.gz со страницы GitHub Releases и запустите установку. После перезапуска Spotify треки из базы FckCensorData будут автоматически подменяться оригиналами с SoundCloud."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Работает ли плагин с прокси без VPN на всю систему?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Да. Встроенный менеджер прокси в настройках Uncensor внутри Spotify поддерживает HTTP, HTTPS и SOCKS5 (включая удалённый DNS через socks5h://) и применяется к SoundCloud API, загрузке базы, ffmpeg и yt-dlp без перезапуска бэкенда."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Безопасно ли это для аккаунта Spotify?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Расширение работает локально через стандартный API Spicetify, не модифицирует бинарные файлы аккаунта и не отправляет ваши учётные данные на сторонние серверы. Подмена аудиопотока происходит на вашем ПК в реальном времени."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Что делать, если нужный трек не заменился или нашёлся не тот вариант?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Откройте контекстное меню трека в Spotify (ПКМ → Uncensor → Выбрать версию на SoundCloud...), прослушайте найденных кандидатов прямо в модальном окне или вставьте свою ссылку на soundcloud.com. Привязка сохранится в track_overrides.json."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Как добавить свой трек в постоянную замену или исключить из неё?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "В контекстном меню трека выберите «Всегда заменять» (custom_tracks.json) или «Не заменять (исключить)» (excluded_tracks.json). Все списки можно также просматривать и редактировать в окне настроек Uncensor внутри Spotify."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Нужно ли скачивать треки на диск и где хранится кэш?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Нет, плагин воспроизводит потоковое аудио на лету через MediaSource (audio/mpeg) и буфер в RAM (128 MiB LRU). По умолчанию дополнительно включён персистентный дисковый LRU-кэш (512 MiB) в папке cache рядом с программой для мгновенного повторного запуска и перемотки; при желании его можно отключить или очистить в настройках."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0d1113;
+      --surface: #141a1d;
+      --surface-elevated: #192125;
+      --border: rgba(255, 255, 255, 0.1);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #eef3f1;
+      --text-muted: #9fb0aa;
+      --green: #1db954;
+      --green-bright: #2fe06e;
+      --orange: #ff5500;
+      --radius: 16px;
+      --max-w: 1080px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      background:
+        radial-gradient(820px 520px at 10% -5%, rgba(29, 185, 84, 0.14), transparent 60%),
+        radial-gradient(740px 500px at 95% 8%, rgba(255, 85, 0, 0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--green-bright);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    a:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--green-bright);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+
+    .container {
+      width: min(100% - 32px, var(--max-w));
+      margin-inline: auto;
+    }
+
+    header.site-header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      background: rgba(13, 17, 19, 0.84);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 62px;
+      flex-wrap: wrap;
+      padding-block: 8px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1rem;
+      color: var(--text);
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand img {
+      border-radius: 8px;
+      display: block;
+    }
+
+    nav.top-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+      font-size: 0.94rem;
+    }
+
+    nav.top-links a {
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    nav.top-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .hero {
+      padding: 64px 0 48px;
+    }
+
+    .hero-card {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 28px;
+      align-items: center;
+      background: linear-gradient(155deg, rgba(25, 33, 37, 0.92), rgba(18, 23, 26, 0.92));
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 36px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+
+    .hero-icon {
+      width: 96px;
+      height: 96px;
+      border-radius: 22px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 36px rgba(29, 185, 84, 0.18);
+      display: block;
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .tag {
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-muted);
+    }
+
+    .tag.primary {
+      background: rgba(29, 185, 84, 0.14);
+      border-color: rgba(29, 185, 84, 0.4);
+      color: #8bf5af;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(1.75rem, 3.3vw, 2.55rem);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+    }
+
+    .lead {
+      margin: 0 0 24px;
+      font-size: 1.06rem;
+      color: #cdd8d3;
+      max-width: 66ch;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 20px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 0.96rem;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elevated);
+      color: var(--text);
+      transition: transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+      border-color: rgba(255, 255, 255, 0.34);
+      transform: translateY(-1px);
+    }
+
+    .btn.primary {
+      background: var(--green);
+      border-color: var(--green);
+      color: #06140b;
+    }
+
+    .btn.primary:hover {
+      background: var(--green-bright);
+      border-color: var(--green-bright);
+    }
+
+    main section {
+      padding: 36px 0;
+    }
+
+    h2 {
+      margin: 0 0 20px;
+      font-size: clamp(1.35rem, 2.2vw, 1.75rem);
+      letter-spacing: -0.015em;
+      color: #ffffff;
+    }
+
+    h3 {
+      margin: 0 0 8px;
+      font-size: 1.06rem;
+      color: #ffffff;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 0.96rem;
+    }
+
+    .install-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+    }
+
+    .install-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .install-card ol {
+      margin: 10px 0 0;
+      padding-left: 20px;
+      color: #cdd8d3;
+      font-size: 0.95rem;
+    }
+
+    .install-card li + li {
+      margin-top: 8px;
+    }
+
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+    }
+
+    code {
+      background: rgba(255, 255, 255, 0.07);
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #e6f4ec;
+    }
+
+    pre {
+      margin: 12px 0 0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: #090c0e;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      color: #d7e5de;
+      line-height: 1.5;
+    }
+
+    /* Native <details> accordion following Modern Web Guidance */
+    .accordion {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .accordion details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+
+    .accordion summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.65em;
+      padding: 18px 20px;
+      font-weight: 700;
+      font-size: 1rem;
+      color: #ffffff;
+      cursor: pointer;
+    }
+
+    .accordion summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .accordion summary::before {
+      content: "";
+      inline-size: 1.05em;
+      block-size: 1.05em;
+      flex-shrink: 0;
+      background-color: var(--green-bright);
+      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M6.7 9.3a1 1 0 0 1 1.4 0L12 13.17l3.9-3.88a1 1 0 1 1 1.4 1.42l-4.6 4.59a1 1 0 0 1-1.4 0L6.7 10.7a1 1 0 0 1 0-1.4Z'/%3E%3C/svg%3E") no-repeat center / contain;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M6.7 9.3a1 1 0 0 1 1.4 0L12 13.17l3.9-3.88a1 1 0 1 1 1.4 1.42l-4.6 4.59a1 1 0 0 1-1.4 0L6.7 10.7a1 1 0 0 1 0-1.4Z'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+
+    .accordion details[open] > summary::before {
+      rotate: 0deg;
+    }
+
+    .accordion details::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    .accordion details:not([open])::details-content {
+      block-size: 0;
+    }
+
+    .faq-body {
+      padding: 0 20px 18px 46px;
+      color: var(--text-muted);
+      font-size: 0.96rem;
+    }
+
+    .faq-body p {
+      margin: 0;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .accordion summary::before {
+        transition: rotate 0.2s ease;
+      }
+
+      .accordion details::details-content {
+        transition: block-size 0.28s ease-in-out, content-visibility 0.28s ease-in-out;
+        transition-behavior: allow-discrete;
+      }
+    }
+
+    .en-box {
+      background: linear-gradient(145deg, rgba(20, 26, 29, 0.95), rgba(15, 20, 22, 0.95));
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 26px;
+    }
+
+    .en-box p {
+      color: #cdd8d3;
+      margin: 0 0 12px;
+    }
+
+    .en-box ul {
+      margin: 0;
+      padding-left: 20px;
+      color: var(--text-muted);
+    }
+
+    .en-box li + li {
+      margin-top: 6px;
+    }
+
+    footer {
+      margin-top: 32px;
+      padding: 28px 0 44px;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.92rem;
+    }
+
+    .footer-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    @media (max-width: 720px) {
+      .hero {
+        padding-top: 36px;
+      }
+
+      .hero-card {
+        grid-template-columns: 1fr;
+        padding: 24px;
+      }
+
+      .faq-body {
+        padding-left: 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="#top">
+        <img src="icon.png" width="32" height="32" alt="Spicetify Uncensor">
+        <span>spicetify-uncensor</span>
+      </a>
+      <nav class="top-links" aria-label="Навигация по странице">
+        <a href="#features">Возможности</a>
+        <a href="#install">Установка</a>
+        <a href="#faq">FAQ</a>
+        <a href="#english">English</a>
+        <a href="https://github.com/Fluorouacil/spicetify-uncensor" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <section class="hero" aria-label="Обзор проекта">
+      <div class="hero-card">
+        <img class="hero-icon" src="icon.png" width="96" height="96" fetchpriority="high" alt="Иконка Spicetify Uncensor — плагин для прослушивания треков без цензуры в Spotify">
+        <div>
+          <div class="badge-row">
+            <span class="tag primary">Spicetify v2+</span>
+            <span class="tag">Rust + Axum</span>
+            <span class="tag">TypeScript + MSE</span>
+            <span class="tag">Windows &amp; Linux</span>
+            <span class="tag">MIT License</span>
+          </div>
+          <h1>Spicetify Uncensor — треки без цензуры в Spotify</h1>
+          <p class="lead">
+            Бесплатный плагин для Spicetify с лёгким локальным Rust-бэкендом, который позволяет <strong>убрать цензуру в Spotify</strong> на лету. При включении зацензуренного трека расширение автоматически находит и воспроизводит оригинальную версию с <strong>SoundCloud</strong> без скачивания файлов на диск — с умным кэшем, выравниванием громкости, кроссфейдом и удобным интерфейсом внутри Spotify.
+          </p>
+          <div class="actions">
+            <a class="btn primary" href="https://github.com/Fluorouacil/spicetify-uncensor/releases/latest/download/SpicetifyUncensor-Setup-windows-x64.exe" rel="noopener">Скачать установщик Windows (.exe)</a>
+            <a class="btn" href="https://github.com/Fluorouacil/spicetify-uncensor/releases/latest" rel="noopener">Все релизы (Windows / Linux)</a>
+            <a class="btn" href="https://github.com/Fluorouacil/spicetify-uncensor" rel="noopener">Открыть репозиторий на GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" aria-labelledby="features-heading">
+      <h2 id="features-heading">Основные возможности</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>База FckCensorData + свои списки</h3>
+          <p>Загружает и кэширует базу зацензуренных треков с <code>ETag</code> и индексом <code>O(1)</code>. Поддерживает постоянные замены, исключения и ручные ссылки SoundCloud.</p>
+        </article>
+        <article class="card">
+          <h3>Поток без скачивания и LRU-кэш</h3>
+          <p>Воспроизведение через нативный <code>MediaSource (audio/mpeg)</code> с буфером в RAM (128 MiB) и дисковым кэшем (512 MiB) для мгновенной перемотки по <code>HTTP 206 Range</code>.</p>
+        </article>
+        <article class="card">
+          <h3>Точная громкость −60 dB и LUFS</h3>
+          <p>Воспроизводит логарифмическую кривую громкости Spotify, читает уровень нормализации (Quiet/Normal/Loud) и выравнивает треки через <code>ffmpeg ebur128</code> без пампинга.</p>
+        </article>
+        <article class="card">
+          <h3>Crossfade, Gapless и Connect</h3>
+          <p>Дуал-дек движок повторяет настройки Crossfade и Gapless из Spotify и автоматически отключает подмену при проигрывании на внешнем устройстве Spotify Connect.</p>
+        </article>
+        <article class="card">
+          <h3>Удобный UI внутри Spotify</h3>
+          <p>Бейдж <code>UNCENSORED</code> с мгновенным A/B-переключением, метки <code>[U]</code> в плейлистах, выбор версии на SoundCloud с предпрослушиванием и окно настроек.</p>
+        </article>
+        <article class="card">
+          <h3>Прокси HTTP/SOCKS5 и трей Windows</h3>
+          <p>Настройка <code>http://</code>, <code>https://</code> и <code>socks5://</code> прямо в интерфейсе Spotify без перезапуска бэкенда, ротация логов и системный трей Windows.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-heading">
+      <h2 id="install-heading">Установка</h2>
+      <div class="install-grid">
+        <article class="install-card">
+          <h3>Windows — установщик (.exe)</h3>
+          <ol>
+            <li>Установите <strong>Spotify</strong> и <a href="https://spicetify.app/" rel="noopener">Spicetify</a>.</li>
+            <li>Скачайте <code>SpicetifyUncensor-Setup-windows-x64.exe</code> со страницы <a href="https://github.com/Fluorouacil/spicetify-uncensor/releases/latest" rel="noopener">Releases</a>.</li>
+            <li>Запустите мастер — при отсутствии портативные <code>ffmpeg</code> и <code>yt-dlp</code> скачаются автоматически, а расширение подключится в Spicetify.</li>
+          </ol>
+        </article>
+        <article class="install-card">
+          <h3>Windows — архив (.zip)</h3>
+          <ol>
+            <li>Скачайте и распакуйте <code>spicetify-uncensor-windows-x64.zip</code>.</li>
+            <li>Запустите скрипт установки из распакованной папки:
+              <pre><code>powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1</code></pre>
+            </li>
+            <li>Перезапустите клиент Spotify.</li>
+          </ol>
+        </article>
+        <article class="install-card">
+          <h3>Linux (x64)</h3>
+          <ol>
+            <li>Скачайте <code>spicetify-uncensor-linux-x64.tar.gz</code> с GitHub Releases.</li>
+            <li>Распакуйте архив и запустите установщик (поддерживает <code>systemd --user</code>):
+              <pre><code>tar -xzf spicetify-uncensor-linux-x64.tar.gz &amp;&amp; cd spicetify-uncensor
+chmod +x ./scripts/install.sh &amp;&amp; ./scripts/install.sh</code></pre>
+            </li>
+          </ol>
+        </article>
+      </div>
+    </section>
+
+    <section class="accordion" id="faq" aria-labelledby="faq-heading">
+      <h2 id="faq-heading">Частые вопросы (FAQ)</h2>
+
+      <details open>
+        <summary>Как убрать цензуру в Spotify на Windows и Linux?</summary>
+        <div class="faq-body">
+          <p>Установите Spotify и Spicetify, затем скачайте готовый установщик <code>SpicetifyUncensor-Setup-windows-x64.exe</code> (для Windows) или архив <code>spicetify-uncensor-linux-x64.tar.gz</code> со страницы GitHub Releases и запустите установку. После перезапуска Spotify треки из базы FckCensorData будут автоматически подменяться оригиналами с SoundCloud.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Работает ли плагин с прокси без VPN на всю систему?</summary>
+        <div class="faq-body">
+          <p>Да. Встроенный менеджер прокси в настройках Uncensor внутри Spotify поддерживает HTTP, HTTPS и SOCKS5 (включая удалённый DNS через <code>socks5h://</code>) и применяется к SoundCloud API, загрузке базы, <code>ffmpeg</code> и <code>yt-dlp</code> без перезапуска бэкенда.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Безопасно ли это для аккаунта Spotify?</summary>
+        <div class="faq-body">
+          <p>Расширение работает локально через стандартный API Spicetify, не модифицирует бинарные файлы аккаунта и не отправляет ваши учётные данные на сторонние серверы. Подмена аудиопотока происходит на вашем ПК в реальном времени.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Что делать, если нужный трек не заменился или нашёлся не тот вариант?</summary>
+        <div class="faq-body">
+          <p>Откройте контекстное меню трека в Spotify (ПКМ → <code>Uncensor</code> → <code>Выбрать версию на SoundCloud...</code>), прослушайте найденных кандидатов прямо в модальном окне или вставьте свою ссылку на <code>soundcloud.com</code>. Привязка сохранится в <code>track_overrides.json</code>.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Как добавить свой трек в постоянную замену или исключить из неё?</summary>
+        <div class="faq-body">
+          <p>В контекстном меню трека выберите «Всегда заменять» (<code>custom_tracks.json</code>) или «Не заменять (исключить)» (<code>excluded_tracks.json</code>). Все списки можно также просматривать и редактировать в окне настроек Uncensor внутри Spotify.</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>Нужно ли скачивать треки на диск и где хранится кэш?</summary>
+        <div class="faq-body">
+          <p>Нет, плагин воспроизводит потоковое аудио на лету через <code>MediaSource (audio/mpeg)</code> и буфер в RAM (128 MiB LRU). По умолчанию дополнительно включён персистентный дисковый LRU-кэш (512 MiB) в папке <code>cache</code> рядом с программой для мгновенного повторного запуска и перемотки; при желании его можно отключить или очистить в настройках.</p>
+        </div>
+      </details>
+    </section>
+
+    <section id="english" lang="en" aria-labelledby="english-heading">
+      <h2 id="english-heading">English Overview</h2>
+      <div class="en-box">
+        <p>
+          <strong>spicetify-uncensor</strong> is an open-source <a href="https://spicetify.app/" rel="noopener">Spicetify</a> extension paired with a lightweight local <strong>Rust / Axum</strong> backend that detects censored tracks in Spotify and seamlessly streams original uncensored versions from <strong>SoundCloud</strong> in real time.
+        </p>
+        <ul>
+          <li><strong>Zero-download live playback:</strong> Progressive <code>MediaSource (audio/mpeg)</code> with 128 MiB RAM + 512 MiB disk LRU cache and instant <code>HTTP 206 Range</code> seeking.</li>
+          <li><strong>Smart SoundCloud matching:</strong> Duration verification, Cyrillic/Latin phonetic transliteration, DRM transcoding filtering, and anti-remix/speed-up/cover ranking.</li>
+          <li><strong>Spotify-native audio quality:</strong> Exact <code>-60 dB</code> Spotify volume curve, EBU R128 LUFS normalization, dual-deck Crossfade &amp; Gapless transitions, and Spotify Connect awareness.</li>
+          <li><strong>Built-in Spotify controls &amp; proxy:</strong> A/B toggle badge, playlist <code>[U]</code> indicators, interactive SoundCloud candidate preview picker, and runtime HTTP/HTTPS/SOCKS5 proxy settings.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-row">
+      <span>© 2026 Fluorouacil · Открытый проект под лицензией MIT</span>
+      <nav class="footer-links" aria-label="Ссылки проекта">
+        <a href="https://github.com/Fluorouacil/spicetify-uncensor" rel="noopener">GitHub Repo</a>
+        <a href="https://github.com/Fluorouacil/spicetify-uncensor/releases/latest" rel="noopener">Latest Release</a>
+        <a href="https://github.com/Fluorouacil/spicetify-uncensor/issues" rel="noopener">Issues</a>
+        <a href="https://github.com/Hazzz895/FckCensorData" rel="noopener">FckCensorData</a>
+        <a href="https://spicetify.app/" rel="noopener">Spicetify</a>
+        <a href="https://github.com/Fluorouacil/spicetify-uncensor/blob/main/LICENSE" rel="noopener">MIT License</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

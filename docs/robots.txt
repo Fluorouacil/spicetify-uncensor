@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://fluorouacil.github.io/spicetify-uncensor/sitemap.xml

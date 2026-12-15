@@ -202,7 +202,10 @@ jobs:
           make_latest: true
           generate_release_notes: ${{ steps.meta.outputs.generate_notes }}
           body: |
-            Автоматическая сборка из коммита `${{ github.sha }}`.
+            Плагин для **Spicetify** с локальным Rust-бэкендом, позволяющий убрать цензуру в Spotify и слушать оригинальные версии треков с SoundCloud в реальном времени без скачивания.
+            Live uncensored Spotify tracks via SoundCloud for **Windows** and **Linux** (Spicetify v2+ extension + Rust/Axum backend).
+
+            🌐 **[Страница проекта / Documentation](https://fluorouacil.github.io/spicetify-uncensor/)** · Автоматическая сборка из коммита `${{ github.sha }}`.
 
             ### Скачать и установить
             - **Windows (установщик):** `SpicetifyUncensor-Setup-windows-x64.exe` — мастер установки с выбором автозапуска и автоматическим применением в Spicetify.
