@@ -3,10 +3,15 @@ use crate::custom_list::{CustomTrackDto, CustomTrackList};
 use crate::database::TrackDatabase;
 use crate::downloader::{find_local_file, DownloadRequest, Downloader};
 use crate::hls_proxy::HlsProxy;
+use crate::logging::read_log_tail;
 use crate::loudness::LoudnessAnalyzer;
-use crate::soundcloud::SoundCloudClient;
+use crate::overrides::{
+    is_valid_soundcloud_url, ExcludedTrackDto, ExcludedTrackList, TrackOverrideDto,
+    TrackOverrideList,
+};
+use crate::soundcloud::{ScCandidateDto, SoundCloudClient};
 use crate::streamer::Streamer;
-use crate::track_cache::{parse_byte_range, stream_entry, TrackCache, TrackCacheStatus};
+use crate::track_cache::{parse_byte_range, stream_entry, CacheStats, TrackCache, TrackCacheStatus};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::HeaderName;
@@ -14,11 +19,22 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Mutex};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use tracing::info;
+
+#[derive(Clone, Serialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,14 +47,24 @@ pub struct AppState {
     pub loudness: Arc<LoudnessAnalyzer>,
     pub sc: Arc<SoundCloudClient>,
     pub custom: Arc<CustomTrackList>,
+    pub excluded: Arc<ExcludedTrackList>,
+    pub overrides: Arc<TrackOverrideList>,
+    pub http_client: Client,
+    pub update_cache: Arc<Mutex<Option<(UpdateInfo, Instant)>>>,
+    pub shutdown_tx: watch::Sender<bool>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/check", post(check))
+        .route("/check/batch", post(check_batch))
         .route("/custom", get(list_custom).post(add_custom).delete(remove_custom))
+        .route("/excluded", get(list_excluded).post(add_excluded).delete(remove_excluded))
+        .route("/overrides", get(list_overrides).post(set_override).delete(remove_override))
         .route("/resolve", post(resolve))
+        .route("/candidates", post(candidates))
+        .route("/candidates/preview", get(candidate_preview))
         .route("/audio", get(audio_stream))
         .route("/audio/status", get(audio_status))
         .route("/loudness", get(loudness))
@@ -48,19 +74,44 @@ pub fn router(state: AppState) -> Router {
         .route("/live", get(live))
         .route("/download", post(download))
         .route("/stream", get(stream))
+        .route("/db/refresh", post(refresh_db))
+        .route("/cache/clear", post(clear_cache))
+        .route("/logs", get(get_logs))
+        .route("/update", get(check_update))
+        .route("/shutdown", post(shutdown))
         .with_state(state)
 }
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
+    version: &'static str,
     tracks_count: usize,
+    last_db_refresh_unix: Option<u64>,
+    custom_count: usize,
+    excluded_count: usize,
+    overrides_count: usize,
+    cache: CacheStats,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let (tracks_count, last_db_refresh_unix, custom_count, excluded_count, overrides_count, cache) = tokio::join!(
+        state.db.len(),
+        state.db.last_refreshed_unix(),
+        state.custom.len(),
+        state.excluded.len(),
+        state.overrides.len(),
+        state.track_cache.stats(),
+    );
     Json(HealthResponse {
         status: "ok",
-        tracks_count: state.db.len().await,
+        version: env!("CARGO_PKG_VERSION"),
+        tracks_count,
+        last_db_refresh_unix,
+        custom_count,
+        excluded_count,
+        overrides_count,
+        cache,
     })
 }
 
@@ -74,6 +125,9 @@ struct CheckRequest {
 struct CheckResponse {
     is_censored: bool,
     is_custom: bool,
+    is_excluded: bool,
+    has_override: bool,
+    override_url: Option<String>,
     yandex_id: Option<String>,
     local_file_exists: bool,
 }
@@ -84,15 +138,72 @@ async fn check(
 ) -> Json<CheckResponse> {
     let matched = state.db.find(&payload.artist, &payload.title).await;
     let is_custom = state.custom.contains(&payload.artist, &payload.title).await;
+    let is_excluded = state.excluded.contains(&payload.artist, &payload.title).await;
+    let override_entry = state.overrides.get(&payload.artist, &payload.title).await;
+    let has_override = override_entry.is_some();
     let local_file_exists =
         find_local_file(&state.config.output_dir, &payload.artist, &payload.title).is_some();
 
     Json(CheckResponse {
-        is_censored: matched.is_some() || is_custom,
+        is_censored: !is_excluded && (matched.is_some() || is_custom || has_override),
         is_custom,
+        is_excluded,
+        has_override,
+        override_url: override_entry.map(|o| o.soundcloud_url),
         yandex_id: matched.map(|m| m.yandex_id),
         local_file_exists,
     })
+}
+
+#[derive(Deserialize)]
+struct BatchCheckItem {
+    id: String,
+    artist: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct BatchCheckRequest {
+    tracks: Vec<BatchCheckItem>,
+}
+
+#[derive(Serialize)]
+struct BatchCheckResult {
+    id: String,
+    is_censored: bool,
+    is_custom: bool,
+    is_excluded: bool,
+    has_override: bool,
+    local_file_exists: bool,
+}
+
+#[derive(Serialize)]
+struct BatchCheckResponse {
+    results: Vec<BatchCheckResult>,
+}
+
+async fn check_batch(
+    State(state): State<AppState>,
+    Json(payload): Json<BatchCheckRequest>,
+) -> Json<BatchCheckResponse> {
+    let mut results = Vec::with_capacity(payload.tracks.len().min(200));
+    for item in payload.tracks.into_iter().take(200) {
+        let matched = state.db.find(&item.artist, &item.title).await;
+        let is_custom = state.custom.contains(&item.artist, &item.title).await;
+        let is_excluded = state.excluded.contains(&item.artist, &item.title).await;
+        let has_override = state.overrides.get(&item.artist, &item.title).await.is_some();
+        let local_file_exists =
+            find_local_file(&state.config.output_dir, &item.artist, &item.title).is_some();
+        results.push(BatchCheckResult {
+            id: item.id,
+            is_censored: !is_excluded && (matched.is_some() || is_custom || has_override),
+            is_custom,
+            is_excluded,
+            has_override,
+            local_file_exists,
+        });
+    }
+    Json(BatchCheckResponse { results })
 }
 
 #[derive(Serialize)]
@@ -194,14 +305,128 @@ async fn download(
 }
 
 #[derive(Serialize)]
+struct ExcludedListResponse {
+    tracks: Vec<ExcludedTrackDto>,
+}
+
+async fn list_excluded(State(state): State<AppState>) -> Json<ExcludedListResponse> {
+    Json(ExcludedListResponse {
+        tracks: state.excluded.list().await,
+    })
+}
+
+async fn add_excluded(
+    State(state): State<AppState>,
+    Json(payload): Json<CheckRequest>,
+) -> Result<Json<CustomAddResponse>, (StatusCode, Json<ErrorResponse>)> {
+    match state.excluded.add(payload.artist, payload.title).await {
+        Ok((added, count)) => Ok(Json(CustomAddResponse { added, count })),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse { error: err }),
+        )),
+    }
+}
+
+async fn remove_excluded(
+    State(state): State<AppState>,
+    Json(payload): Json<CheckRequest>,
+) -> Result<Json<CustomRemoveResponse>, (StatusCode, Json<ErrorResponse>)> {
+    match state.excluded.remove(&payload.artist, &payload.title).await {
+        Ok((removed, count)) => Ok(Json(CustomRemoveResponse { removed, count })),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: err }),
+        )),
+    }
+}
+
+#[derive(Serialize)]
+struct OverridesListResponse {
+    overrides: Vec<TrackOverrideDto>,
+}
+
+#[derive(Serialize)]
+struct OverrideSetResponse {
+    count: usize,
+}
+
+async fn list_overrides(State(state): State<AppState>) -> Json<OverridesListResponse> {
+    Json(OverridesListResponse {
+        overrides: state.overrides.list().await,
+    })
+}
+
+async fn set_override(
+    State(state): State<AppState>,
+    Json(payload): Json<TrackOverrideDto>,
+) -> Result<Json<OverrideSetResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let artist = payload.artist.clone();
+    let title = payload.title.clone();
+    match state.overrides.set(payload).await {
+        Ok(count) => {
+            let track_key = LoudnessAnalyzer::track_key(&artist, &title);
+            state.streamer.invalidate(&artist, &title).await;
+            state.track_cache.invalidate(&track_key).await;
+            state.loudness.invalidate(&track_key).await;
+            Ok(Json(OverrideSetResponse { count }))
+        }
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse { error: err }),
+        )),
+    }
+}
+
+async fn remove_override(
+    State(state): State<AppState>,
+    Json(payload): Json<CheckRequest>,
+) -> Result<Json<CustomRemoveResponse>, (StatusCode, Json<ErrorResponse>)> {
+    match state.overrides.remove(&payload.artist, &payload.title).await {
+        Ok((removed, count)) => {
+            if removed {
+                let track_key = LoudnessAnalyzer::track_key(&payload.artist, &payload.title);
+                state.streamer.invalidate(&payload.artist, &payload.title).await;
+                state.track_cache.invalidate(&track_key).await;
+                state.loudness.invalidate(&track_key).await;
+            }
+            Ok(Json(CustomRemoveResponse { removed, count }))
+        }
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: err }),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResolveRequest {
+    artist: String,
+    title: String,
+    duration_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
 struct ResolveResponse {
     ready: bool,
     source: String,
     title: String,
+    url: Option<String>,
     is_hls: bool,
     cached: bool,
+    is_override: bool,
     duration_sec: Option<f64>,
     loudness_lufs: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct CandidatesResponse {
+    candidates: Vec<ScCandidateDto>,
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -220,29 +445,53 @@ fn base_url(config: &Config) -> String {
     format!("http://{}:{}", config.host, config.port)
 }
 
+async fn resolve_effective(
+    state: &AppState,
+    artist: &str,
+    title: &str,
+    duration_ms: Option<u64>,
+) -> Result<(crate::streamer::ResolvedStream, bool), String> {
+    if let Some(ov) = state.overrides.get(artist, title).await {
+        let resolved = state
+            .streamer
+            .resolve_override_url(artist, title, &ov.soundcloud_url)
+            .await?;
+        Ok((resolved, true))
+    } else {
+        let resolved = state.streamer.resolve(artist, title, duration_ms).await?;
+        Ok((resolved, false))
+    }
+}
+
 async fn resolve(
     State(state): State<AppState>,
-    Json(payload): Json<CheckRequest>,
+    Json(payload): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, (StatusCode, Json<ErrorResponse>)> {
     info!("resolve request: {} - {}", payload.artist, payload.title);
     let track_key = LoudnessAnalyzer::track_key(&payload.artist, &payload.title);
     let loudness_lufs = state.loudness.get_cached(&track_key).await;
+    let override_entry = state.overrides.get(&payload.artist, &payload.title).await;
     let cache_status = state.track_cache.status(&track_key).await;
 
     if cache_status.cached {
         return Ok(Json(ResolveResponse {
             ready: true,
             source: "cache".to_string(),
-            title: payload.title,
+            title: override_entry
+                .as_ref()
+                .and_then(|o| o.sc_title.clone())
+                .unwrap_or(payload.title),
+            url: override_entry.as_ref().map(|o| o.soundcloud_url.clone()),
             is_hls: false,
             cached: true,
+            is_override: override_entry.is_some(),
             duration_sec: cache_status.duration_sec,
             loudness_lufs,
         }));
     }
 
-    match state.streamer.resolve(&payload.artist, &payload.title).await {
-        Ok(resolved) => {
+    match resolve_effective(&state, &payload.artist, &payload.title, payload.duration_ms).await {
+        Ok((resolved, is_override)) => {
             let is_hls = resolved.url.contains(".m3u8");
             let base = base_url(&state.config);
 
@@ -264,8 +513,10 @@ async fn resolve(
                 ready: true,
                 source: resolved.source,
                 title: resolved.title,
+                url: resolved.permalink_url,
                 is_hls,
                 cached: false,
+                is_override,
                 duration_sec: cache_status.duration_sec,
                 loudness_lufs,
             }))
@@ -274,6 +525,54 @@ async fn resolve(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error: err }),
         )),
+    }
+}
+
+async fn candidates(
+    State(state): State<AppState>,
+    Json(payload): Json<ResolveRequest>,
+) -> Result<Json<CandidatesResponse>, (StatusCode, Json<ErrorResponse>)> {
+    match state
+        .sc
+        .search_candidates(&payload.artist, &payload.title, payload.duration_ms, 8)
+        .await
+    {
+        Ok(list) => Ok(Json(CandidatesResponse { candidates: list })),
+        Err(err) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse { error: err }),
+        )),
+    }
+}
+
+async fn candidate_preview(
+    State(state): State<AppState>,
+    Query(query): Query<PreviewQuery>,
+) -> Response {
+    if !is_valid_soundcloud_url(&query.url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid SoundCloud URL".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    match state.streamer.open_preview_stream(&query.url).await {
+        Ok(stream) => {
+            let mut res = Response::new(Body::from_stream(stream));
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse { error: err }),
+        )
+            .into_response(),
     }
 }
 
@@ -296,7 +595,7 @@ async fn audio_stream(
     let entry = if let Some(completed) = state.track_cache.get_completed(&track_key).await {
         completed
     } else {
-        let resolved = match state.streamer.resolve(&query.artist, &query.title).await {
+        let (resolved, _) = match resolve_effective(&state, &query.artist, &query.title, None).await {
             Ok(r) => r,
             Err(err) => {
                 return (
@@ -409,7 +708,17 @@ async fn loudness(
         } else {
             None
         }
-    } else if let Ok(resolved) = state.streamer.resolve(&query.artist, &query.title).await {
+    } else if let Some(cached) = state.loudness.get_cached(&key).await {
+        Some(cached)
+    } else if let Some(entry) = state.track_cache.get_completed(&key).await {
+        if let Some(cached) = state.loudness.get_cached(&key).await {
+            Some(cached)
+        } else if let Some((bytes, _, _)) = entry.snapshot_completed().await {
+            state.loudness.measure_bytes(&key, bytes).await.ok()
+        } else {
+            None
+        }
+    } else if let Ok((resolved, _)) = resolve_effective(&state, &query.artist, &query.title, None).await {
         if resolved.url.contains(".m3u8") {
             let base = base_url(&state.config);
             state
@@ -431,7 +740,7 @@ async fn hls_manifest(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
 ) -> Response {
-    let resolved = match state.streamer.resolve(&query.artist, &query.title).await {
+    let (resolved, _) = match resolve_effective(&state, &query.artist, &query.title, None).await {
         Ok(r) => r,
         Err(err) => {
             return (
@@ -490,7 +799,7 @@ async fn proxy(
     Query(query): Query<StreamQuery>,
     req_headers: HeaderMap,
 ) -> Response {
-    let resolved = match state.streamer.resolve(&query.artist, &query.title).await {
+    let (resolved, _) = match resolve_effective(&state, &query.artist, &query.title, None).await {
         Ok(r) => r,
         Err(err) => {
             return (
@@ -607,4 +916,138 @@ async fn stream(
         )
             .into_response(),
     }
+}
+
+#[derive(Serialize)]
+struct RefreshDbResponse {
+    tracks_count: usize,
+}
+
+async fn refresh_db(
+    State(state): State<AppState>,
+) -> Result<Json<RefreshDbResponse>, (StatusCode, Json<ErrorResponse>)> {
+    match state.db.refresh(true).await {
+        Ok(tracks_count) => Ok(Json(RefreshDbResponse { tracks_count })),
+        Err(err) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse { error: err }),
+        )),
+    }
+}
+
+#[derive(Serialize)]
+struct ClearCacheResponse {
+    cleared: bool,
+    cache: CacheStats,
+}
+
+async fn clear_cache(State(state): State<AppState>) -> Json<ClearCacheResponse> {
+    state.track_cache.clear_all().await;
+    state.streamer.clear_cache().await;
+    state.loudness.clear_cache().await;
+    Json(ClearCacheResponse {
+        cleared: true,
+        cache: state.track_cache.stats().await,
+    })
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    lines: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct LogsResponse {
+    path: String,
+    lines: Vec<String>,
+}
+
+async fn get_logs(State(state): State<AppState>, Query(query): Query<LogsQuery>) -> Json<LogsResponse> {
+    let count = query.lines.unwrap_or(200).clamp(10, 1000);
+    let lines = read_log_tail(&state.config.log_path, count);
+    Json(LogsResponse {
+        path: state.config.log_path.to_string_lossy().into_owned(),
+        lines,
+    })
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseDto {
+    tag_name: Option<String>,
+    html_url: Option<String>,
+}
+
+const UPDATE_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+async fn check_update(State(state): State<AppState>) -> Json<UpdateInfo> {
+    {
+        let guard = state.update_cache.lock().await;
+        if let Some((cached, ts)) = guard.as_ref() {
+            if ts.elapsed() < UPDATE_CACHE_TTL {
+                return Json(cached.clone());
+            }
+        }
+    }
+
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let mut info = UpdateInfo {
+        current_version: current.clone(),
+        latest_version: None,
+        update_available: false,
+        release_url: None,
+    };
+
+    if let Ok(resp) = state
+        .http_client
+        .get("https://api.github.com/repos/Fluorouacil/spicetify-uncensor/releases/latest")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(rel) = serde_json::from_slice::<GitHubReleaseDto>(&bytes) {
+                    if let Some(tag) = rel.tag_name {
+                        let clean = tag.trim().trim_start_matches('v').to_string();
+                        if !clean.is_empty() && clean != "latest" {
+                            info.update_available = is_newer_semver(&clean, &current);
+                            info.latest_version = Some(clean);
+                            info.release_url = rel.html_url;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    *state.update_cache.lock().await = Some((info.clone(), Instant::now()));
+    Json(info)
+}
+
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+#[derive(Serialize)]
+struct ShutdownResponse {
+    shutting_down: bool,
+}
+
+async fn shutdown(State(state): State<AppState>) -> Json<ShutdownResponse> {
+    let _ = state.shutdown_tx.send(true);
+    Json(ShutdownResponse {
+        shutting_down: true,
+    })
 }

@@ -11,8 +11,5 @@
   "devDependencies": {
     "esbuild": "^0.24.0",
     "typescript": "^5.7.0"
-  },
-  "dependencies": {
-    "hls.js": "^1.7.5"
   }
 }

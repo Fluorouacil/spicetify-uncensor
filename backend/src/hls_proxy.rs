@@ -202,32 +202,6 @@ impl HlsProxy {
         res
     }
 
-    #[allow(dead_code)]
-    pub fn prefetch_head(self: Arc<Self>, upstream_url: String, base_url: String) {
-        tokio::spawn(async move {
-            let Ok(info) = self.get_manifest(&upstream_url, &base_url).await else {
-                return;
-            };
-            let mut targets = Vec::new();
-            if let Some(init_id) = info.init_id {
-                targets.push(init_id);
-            }
-            if let Some(first_seg) = info.segment_ids.into_iter().next() {
-                targets.push(first_seg);
-            }
-            let mut handles = Vec::new();
-            for id in targets {
-                let this = self.clone();
-                handles.push(tokio::spawn(async move {
-                    let _ = this.get_segment(&id).await;
-                }));
-            }
-            for h in handles {
-                let _ = h.await;
-            }
-        });
-    }
-
     pub async fn get_segment(&self, id: &str) -> Result<(Bytes, String), (StatusCode, String)> {
         if let Some(cached) = self.seg_cache.lock().await.get(id) {
             return Ok(cached);

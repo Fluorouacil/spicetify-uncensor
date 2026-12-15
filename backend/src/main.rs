@@ -5,12 +5,15 @@ mod custom_list;
 mod database;
 mod downloader;
 mod hls_proxy;
+mod logging;
 mod loudness;
 mod matcher;
+mod overrides;
 mod routes;
 mod soundcloud;
 mod streamer;
 mod track_cache;
+mod tray;
 
 use axum::body::Body;
 use axum::http::header::HeaderName;
@@ -23,6 +26,7 @@ use database::TrackDatabase;
 use downloader::Downloader;
 use hls_proxy::HlsProxy;
 use loudness::LoudnessAnalyzer;
+use overrides::{ExcludedTrackList, TrackOverrideList};
 use reqwest::Client;
 use routes::AppState;
 use soundcloud::SoundCloudClient;
@@ -30,20 +34,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use streamer::Streamer;
+use tokio::sync::{watch, Mutex};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 use track_cache::TrackCache;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "spicetify_uncensor=info".into()),
-        )
-        .init();
-
     let config = Arc::new(Config::load());
+    logging::init_logging(config.log_path.clone());
+
     if let Err(err) = tokio::fs::create_dir_all(&config.output_dir).await {
         warn!(
             "failed to create output directory {}: {err}",
@@ -57,25 +57,56 @@ async fn main() {
         .build()
         .expect("failed to build HTTP client");
 
-    let db = Arc::new(TrackDatabase::new(client.clone(), config.data_url.clone()));
-    match db.refresh().await {
+    let db = Arc::new(TrackDatabase::new(
+        client.clone(),
+        config.data_url.clone(),
+        config.db_cache_path.clone(),
+    ));
+    let disk_count = db.load_from_disk().await;
+    if disk_count > 0 {
+        info!("loaded {disk_count} tracks from offline disk cache");
+    }
+    match db.refresh(false).await {
         Ok(count) => info!("loaded {count} tracks into database"),
-        Err(err) => warn!("initial database load failed (continuing offline): {err}"),
+        Err(err) => warn!("initial database load failed (continuing with cached/offline DB): {err}"),
     }
     db.clone().spawn_refresh_task(config.refresh_interval_secs);
 
     let sc = Arc::new(SoundCloudClient::new());
     sc.clone().spawn_warmup();
 
-    let downloader = Arc::new(Downloader::new(config.clone(), client));
+    let downloader = Arc::new(Downloader::new(config.clone(), client.clone()));
     let streamer = Arc::new(Streamer::new(config.clone(), sc.clone()));
     let hls = Arc::new(HlsProxy::new(sc.clone()));
-    let track_cache = Arc::new(TrackCache::new(config.clone(), sc.clone(), hls.clone()));
     let loudness = Arc::new(LoudnessAnalyzer::new(
         config.ffmpeg_path.clone(),
         hls.clone(),
     ));
+    let track_cache = Arc::new(TrackCache::new(
+        config.clone(),
+        sc.clone(),
+        hls.clone(),
+        loudness.clone(),
+    ));
     let custom = Arc::new(CustomTrackList::load(config.custom_list_path.clone()));
+    let excluded = Arc::new(ExcludedTrackList::load(config.excluded_list_path.clone()));
+    let overrides = Arc::new(TrackOverrideList::load(config.overrides_path.clone()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let _tray: Option<tray::TrayHandle> = if config.tray_enabled {
+        Some(tray::spawn(
+            config.port,
+            config.log_path.clone(),
+            tokio::runtime::Handle::current(),
+            db.clone(),
+            track_cache.clone(),
+            streamer.clone(),
+            shutdown_tx.clone(),
+        ))
+    } else {
+        None
+    };
+
     let state = AppState {
         config: config.clone(),
         db,
@@ -86,6 +117,11 @@ async fn main() {
         loudness,
         sc,
         custom,
+        excluded,
+        overrides,
+        http_client: client,
+        update_cache: Arc::new(Mutex::new(None)),
+        shutdown_tx,
     };
 
     let cors = CorsLayer::new()
@@ -121,7 +157,7 @@ async fn main() {
     info!("listening on http://{addr}");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown_rx))
         .await
         .expect("server error");
 }
@@ -135,6 +171,15 @@ async fn private_network_header(req: Request<Body>, next: Next) -> Response {
     res
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let tray_or_api = async {
+        let _ = shutdown_rx.wait_for(|v| *v).await;
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = tray_or_api => {}
+    }
 }

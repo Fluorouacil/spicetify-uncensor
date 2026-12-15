@@ -64,6 +64,32 @@ declare namespace Spicetify {
       register(): void;
       deregister(): void;
     }
+
+    class SubMenu {
+      constructor(
+        name: string,
+        subItems: Item[],
+        shouldAdd?: (uris: string[]) => boolean,
+        isDisabled?: boolean
+      );
+      register(): void;
+      deregister(): void;
+    }
+  }
+
+  namespace Topbar {
+    class Button {
+      element: HTMLElement;
+      constructor(
+        label: string,
+        icon: string,
+        onClick: () => void,
+        disabled?: boolean,
+        isRight?: boolean
+      );
+      register(): void;
+      deregister(): void;
+    }
   }
 
   namespace URI {
@@ -96,6 +122,8 @@ declare namespace Spicetify {
 
   namespace Platform {
     const SettingsAPI: any;
+    const ConnectAPI: any;
+    const PlayerAPI: any;
     const Registry:
       | {
           _map?: Map<{ description?: string }, any>;

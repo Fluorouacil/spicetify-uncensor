@@ -3,6 +3,7 @@
     [switch]$NoAutostart,
     [switch]$DisableAutostart,
     [switch]$EnableAutostart,
+    [switch]$Update,
     [switch]$Uninstall,
     [switch]$NoDeleteDir
 )
@@ -61,6 +62,53 @@ function Get-SpicetifyExtDir {
         $userData = Join-Path $env:APPDATA "spicetify"
     }
     return (Join-Path $userData "Extensions")
+}
+
+function Test-UncensorAutostartEnabled {
+    if (-not (Test-Path $RunKey)) { return $false }
+    $prop = Get-ItemProperty -Path $RunKey -Name "SpicetifyUncensor" -ErrorAction SilentlyContinue
+    return ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace($prop.SpicetifyUncensor))
+}
+
+function Stop-UncensorBackend {
+    $procs = Get-Process -Name "spicetify-uncensor" -ErrorAction SilentlyContinue
+    if (-not $procs) { return }
+
+    $port = 18492
+    $cfgPath = Join-Path $InstallDir "config.json"
+    if (Test-Path $cfgPath) {
+        try {
+            $cfg = Get-Content -Raw -Path $cfgPath | ConvertFrom-Json
+            if ($cfg.port -and [int]$cfg.port -gt 0) {
+                $port = [int]$cfg.port
+            }
+        } catch {
+            # ignore malformed config.json
+        }
+    }
+
+    try {
+        Invoke-RestMethod -Uri "http://127.0.0.1:$port/shutdown" -Method Post -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
+    } catch {
+        # fallback to process termination if HTTP shutdown is unavailable
+    }
+
+    $deadline = (Get-Date).AddMilliseconds(2500)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process -Name "spicetify-uncensor" -ErrorAction SilentlyContinue)) {
+            return
+        }
+        Start-Sleep -Milliseconds 150
+    }
+
+    Get-Process -Name "spicetify-uncensor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $killDeadline = (Get-Date).AddMilliseconds(2000)
+    while ((Get-Date) -lt $killDeadline) {
+        if (-not (Get-Process -Name "spicetify-uncensor" -ErrorAction SilentlyContinue)) {
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
 }
 
 function Set-UncensorAutostart {
@@ -130,7 +178,7 @@ if ($EnableAutostart -and (Test-Path $TargetExe)) {
 }
 
 if ($Uninstall) {
-    Get-Process -Name "spicetify-uncensor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-UncensorBackend
     Set-UncensorAutostart -Enable $false -ExePath $TargetExe
     Set-UncensorShortcut -Create $false -ExePath $TargetExe
 
@@ -153,6 +201,15 @@ if ($Uninstall) {
     }
     Write-Host "Spicetify Uncensor uninstalled. Downloaded music in '$MusicDir' was kept."
     exit 0
+}
+
+$IsInstalled = Test-Path $TargetExe
+$IsUpdateMode = $Update -or $IsInstalled
+if ($IsUpdateMode) {
+    Write-Host "Existing Spicetify Uncensor installation detected at '$InstallDir'."
+    Write-Host "Updating in place (settings, track lists, overrides, and cache will be preserved)..."
+} else {
+    Write-Host "Installing Spicetify Uncensor to '$InstallDir'..."
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -206,7 +263,7 @@ if (-not (Test-Tool "ffmpeg" $FfmpegLocal)) {
     }
 }
 
-Get-Process -Name "spicetify-uncensor" -ErrorAction SilentlyContinue | Stop-Process -Force
+Stop-UncensorBackend
 
 $PrebuiltExe = Join-Path $DistDir "spicetify-uncensor.exe"
 
@@ -276,11 +333,17 @@ if ($LASTEXITCODE -ne 0) {
 
 Set-UncensorShortcut -Create $true -ExePath $TargetExe
 
+$ExistingAutostart = Test-UncensorAutostartEnabled
 $ShouldAutostart = $true
+$KeepAutostartAsIs = $false
+
 if ($NoAutostart) {
     $ShouldAutostart = $false
 } elseif ($Autostart -or $EnableAutostart) {
     $ShouldAutostart = $true
+} elseif ($IsUpdateMode) {
+    $ShouldAutostart = $ExistingAutostart
+    $KeepAutostartAsIs = $true
 } elseif ((-not [Console]::IsInputRedirected) -and [Environment]::UserInteractive) {
     $answer = Read-Host "Add Spicetify Uncensor backend to Windows autostart? [Y/n]"
     if ($answer -match '^(n|no|н|нет)$') {
@@ -288,12 +351,23 @@ if ($NoAutostart) {
     }
 }
 
-Set-UncensorAutostart -Enable $ShouldAutostart -ExePath $TargetExe
+if (-not $KeepAutostartAsIs) {
+    Set-UncensorAutostart -Enable $ShouldAutostart -ExePath $TargetExe
+} elseif ($ShouldAutostart) {
+    if (-not (Test-Path $RunKey)) {
+        New-Item -Path $RunKey -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RunKey -Name "SpicetifyUncensor" -Value "`"$TargetExe`""
+}
 
 Start-Process -FilePath $TargetExe -WindowStyle Hidden
 
 Write-Host ""
-Write-Host "Spicetify Uncensor installed!"
+if ($IsUpdateMode) {
+    Write-Host "Spicetify Uncensor updated!"
+} else {
+    Write-Host "Spicetify Uncensor installed!"
+}
 Write-Host "  Backend dir : $InstallDir"
 Write-Host "  Extension   : $(Join-Path $SpicetifyExtDir 'uncensor.js')"
 Write-Host "  Autostart   : $(if ($ShouldAutostart) { 'Enabled (toggleable in Task Manager -> Startup or via .\scripts\install.ps1 -DisableAutostart)' } else { 'Disabled (start via Start Menu or .\scripts\install.ps1 -EnableAutostart)' })"

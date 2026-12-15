@@ -1,6 +1,64 @@
 const STORAGE_OFFSET_DB = "spicetify-uncensor:gain-offset-db";
 const DEFAULT_TRACK_LUFS = -7.5;
 
+interface WebAudioChain {
+  gain: GainNode;
+}
+
+let sharedAudioCtx: AudioContext | null = null;
+const elementChains = new WeakMap<HTMLAudioElement, WebAudioChain | null>();
+
+function getAudioContext(): AudioContext | null {
+  if (sharedAudioCtx) {
+    if (sharedAudioCtx.state === "suspended") {
+      void sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  }
+  try {
+    const Ctor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    sharedAudioCtx = new Ctor();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function ensureWebAudioChain(audio: HTMLAudioElement): WebAudioChain | null {
+  if (elementChains.has(audio)) {
+    return elementChains.get(audio) ?? null;
+  }
+  const ctx = getAudioContext();
+  if (!ctx) {
+    elementChains.set(audio, null);
+    return null;
+  }
+  try {
+    const source = ctx.createMediaElementSource(audio);
+    const gain = ctx.createGain();
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -1.0;
+    limiter.knee.value = 3.0;
+    limiter.ratio.value = 12.0;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.1;
+
+    source.connect(gain);
+    gain.connect(limiter);
+    limiter.connect(ctx.destination);
+
+    const chain: WebAudioChain = { gain };
+    elementChains.set(audio, chain);
+    return chain;
+  } catch {
+    elementChains.set(audio, null);
+    return null;
+  }
+}
+
 function spotifyVolumeCurve(slider: number): number {
   const v = Math.max(0, Math.min(1, slider));
   if (v <= 0.001) return 0;
@@ -18,7 +76,7 @@ export function computeSpotifyFadeSlider(baseSlider: number, linearMult: number)
   return Math.max(0, Math.min(v, v + Math.log10(m) / 3));
 }
 
-function readGainOffsetDb(): number {
+export function readGainOffsetDb(): number {
   try {
     const raw = localStorage.getItem(STORAGE_OFFSET_DB);
     if (!raw) return 0;
@@ -27,6 +85,16 @@ function readGainOffsetDb(): number {
   } catch {
     return 0;
   }
+}
+
+export function writeGainOffsetDb(db: number): number {
+  const clamped = Number.isFinite(db) ? Math.max(-12, Math.min(12, Math.round(db * 2) / 2)) : 0;
+  try {
+    localStorage.setItem(STORAGE_OFFSET_DB, String(clamped));
+  } catch {
+    // ignore
+  }
+  return clamped;
 }
 
 export class AudioEngine {
@@ -71,24 +139,39 @@ export class AudioEngine {
     this.setVolume(this.lastSlider, this.lastMuted);
   }
 
+  refreshOffset(): void {
+    this.offsetDb = readGainOffsetDb();
+    this.setVolume(this.lastSlider, this.lastMuted);
+  }
+
   private computeStaticGain(): number {
     this.offsetDb = readGainOffsetDb();
     if (!this.normalizeEnabled) {
       return Math.max(0.04, Math.min(2.5, Math.pow(10, this.offsetDb / 20)));
     }
     const sourceLufs = this.trackLufs ?? DEFAULT_TRACK_LUFS;
-    const gainDb = (this.targetLufs - sourceLufs) + this.offsetDb;
+    const gainDb = this.targetLufs - sourceLufs + this.offsetDb;
     return Math.max(0.04, Math.min(2.5, Math.pow(10, gainDb / 20)));
   }
 
   setVolume(slider: number, muted: boolean): void {
     this.lastSlider = slider;
     this.lastMuted = muted;
-    if (muted) {
-      this.audio.volume = 0;
+    const targetLinear = muted
+      ? 0
+      : Math.max(0, Math.min(2.5, spotifyVolumeCurve(slider) * this.computeStaticGain() * this.fadeMultiplier));
+
+    const chain = ensureWebAudioChain(this.audio);
+    if (chain && sharedAudioCtx) {
+      this.audio.volume = 1;
+      try {
+        chain.gain.gain.setTargetAtTime(targetLinear, sharedAudioCtx.currentTime, 0.012);
+      } catch {
+        chain.gain.gain.value = targetLinear;
+      }
       return;
     }
-    const scaled = spotifyVolumeCurve(slider) * this.computeStaticGain() * this.fadeMultiplier;
-    this.audio.volume = Math.max(0, Math.min(1, scaled));
+
+    this.audio.volume = Math.max(0, Math.min(1, targetLinear));
   }
 }

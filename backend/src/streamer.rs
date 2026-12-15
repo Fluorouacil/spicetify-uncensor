@@ -22,6 +22,7 @@ pub struct ResolvedStream {
     pub url: String,
     pub http_headers: HashMap<String, String>,
     pub title: String,
+    pub permalink_url: Option<String>,
     pub source: String,
     pub resolved_at: Instant,
 }
@@ -58,7 +59,12 @@ impl Streamer {
         }
     }
 
-    pub async fn resolve(&self, artist: &str, title: &str) -> Result<ResolvedStream, String> {
+    pub async fn resolve(
+        &self,
+        artist: &str,
+        title: &str,
+        expected_duration_ms: Option<u64>,
+    ) -> Result<ResolvedStream, String> {
         let key = format!("{}\0{}", artist.trim(), title.trim());
 
         if let Some(cached) = self.get_cached(&key).await {
@@ -72,9 +78,54 @@ impl Streamer {
             return Ok(cached);
         }
 
-        let resolved = self.resolve_uncached(artist, title).await?;
+        let resolved = self
+            .resolve_uncached(artist, title, expected_duration_ms)
+            .await?;
         self.cache.lock().await.insert(key, resolved.clone());
         Ok(resolved)
+    }
+
+    pub async fn resolve_override_url(
+        &self,
+        artist: &str,
+        title: &str,
+        permalink_url: &str,
+    ) -> Result<ResolvedStream, String> {
+        let key = format!("{}\0{}", artist.trim(), title.trim());
+
+        if let Some(cached) = self.get_cached(&key).await {
+            if cached.permalink_url.as_deref() == Some(permalink_url) {
+                return Ok(cached);
+            }
+        }
+
+        let lock = self.track_lock(&key).await;
+        let _guard = lock.lock().await;
+
+        if let Some(cached) = self.get_cached(&key).await {
+            if cached.permalink_url.as_deref() == Some(permalink_url) {
+                return Ok(cached);
+            }
+        }
+
+        let resolved = self.sc.resolve_by_url(permalink_url).await?;
+        self.cache.lock().await.insert(key, resolved.clone());
+        Ok(resolved)
+    }
+
+    pub async fn invalidate(&self, artist: &str, title: &str) {
+        let key = format!("{}\0{}", artist.trim(), title.trim());
+        self.cache.lock().await.remove(&key);
+    }
+
+    pub async fn clear_cache(&self) {
+        self.cache.lock().await.clear();
+        self.m3u8_cache.lock().await.clear();
+    }
+
+    pub async fn open_preview_stream(&self, permalink_url: &str) -> Result<ChildAudioStream, String> {
+        let resolved = self.sc.resolve_by_url(permalink_url).await?;
+        self.spawn_ffmpeg_stream(&resolved, 0.0, None, Some(25.0)).await
     }
 
     pub async fn open_live_stream(
@@ -83,7 +134,7 @@ impl Streamer {
         title: &str,
         start_sec: f64,
     ) -> Result<ChildAudioStream, String> {
-        let resolved = self.resolve(artist, title).await?;
+        let resolved = self.resolve(artist, title, None).await?;
         let is_hls = resolved.url.contains(".m3u8");
 
         let sliced = if is_hls && start_sec > 0.25 {
@@ -98,6 +149,17 @@ impl Streamer {
             None
         };
 
+        self.spawn_ffmpeg_stream(&resolved, start_sec, sliced, None).await
+    }
+
+    async fn spawn_ffmpeg_stream(
+        &self,
+        resolved: &ResolvedStream,
+        start_sec: f64,
+        sliced: Option<(String, f64)>,
+        max_duration_sec: Option<f64>,
+    ) -> Result<ChildAudioStream, String> {
+        let is_hls = resolved.url.contains(".m3u8");
         let mut cmd = Command::new(&self.config.ffmpeg_path);
         cmd.arg("-hide_banner")
             .arg("-loglevel")
@@ -160,11 +222,15 @@ impl Streamer {
             }
         }
 
+        if let Some(dur) = max_duration_sec {
+            cmd.arg("-t").arg(format!("{dur:.1}"));
+        }
+
         cmd.arg("-vn")
             .arg("-f")
             .arg("mp3")
             .arg("-b:a")
-            .arg("192k")
+            .arg(if max_duration_sec.is_some() { "128k" } else { "192k" })
             .arg("pipe:1");
 
         #[cfg(windows)]
@@ -230,8 +296,17 @@ impl Streamer {
             .clone()
     }
 
-    async fn resolve_uncached(&self, artist: &str, title: &str) -> Result<ResolvedStream, String> {
-        match self.sc.search_and_resolve(artist, title).await {
+    async fn resolve_uncached(
+        &self,
+        artist: &str,
+        title: &str,
+        expected_duration_ms: Option<u64>,
+    ) -> Result<ResolvedStream, String> {
+        match self
+            .sc
+            .search_and_resolve(artist, title, expected_duration_ms)
+            .await
+        {
             Ok(Some(stream)) => Ok(stream),
             Ok(None) => {
                 let msg = format!(

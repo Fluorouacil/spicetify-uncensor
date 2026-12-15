@@ -15,6 +15,14 @@ pub struct Config {
     pub data_url: String,
     pub refresh_interval_secs: u64,
     pub custom_list_path: PathBuf,
+    pub excluded_list_path: PathBuf,
+    pub overrides_path: PathBuf,
+    pub db_cache_path: PathBuf,
+    pub disk_cache_enabled: bool,
+    pub disk_cache_dir: PathBuf,
+    pub disk_cache_max_mb: u64,
+    pub log_path: PathBuf,
+    pub tray_enabled: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -29,6 +37,14 @@ struct FileConfig {
     data_url: Option<String>,
     refresh_interval_secs: Option<u64>,
     custom_list_path: Option<PathBuf>,
+    excluded_list_path: Option<PathBuf>,
+    overrides_path: Option<PathBuf>,
+    db_cache_path: Option<PathBuf>,
+    disk_cache_enabled: Option<bool>,
+    disk_cache_dir: Option<PathBuf>,
+    disk_cache_max_mb: Option<u64>,
+    log_path: Option<PathBuf>,
+    tray_enabled: Option<bool>,
 }
 
 impl Config {
@@ -69,7 +85,47 @@ impl Config {
         let custom_list_path = env_non_empty("UNCENSOR_CUSTOM_LIST_PATH")
             .map(PathBuf::from)
             .or(file_cfg.custom_list_path)
-            .unwrap_or_else(default_custom_list_path);
+            .unwrap_or_else(|| default_exe_sibling("custom_tracks.json"));
+
+        let excluded_list_path = env_non_empty("UNCENSOR_EXCLUDED_LIST_PATH")
+            .map(PathBuf::from)
+            .or(file_cfg.excluded_list_path)
+            .unwrap_or_else(|| default_exe_sibling("excluded_tracks.json"));
+
+        let overrides_path = env_non_empty("UNCENSOR_OVERRIDES_PATH")
+            .map(PathBuf::from)
+            .or(file_cfg.overrides_path)
+            .unwrap_or_else(|| default_exe_sibling("track_overrides.json"));
+
+        let db_cache_path = file_cfg
+            .db_cache_path
+            .unwrap_or_else(|| default_exe_sibling("fckcensor_cache.html"));
+
+        let disk_cache_enabled = env_non_empty("UNCENSOR_DISK_CACHE")
+            .and_then(|v| parse_bool(&v))
+            .or(file_cfg.disk_cache_enabled)
+            .unwrap_or(true);
+
+        let disk_cache_dir = env_non_empty("UNCENSOR_DISK_CACHE_DIR")
+            .map(PathBuf::from)
+            .or(file_cfg.disk_cache_dir)
+            .unwrap_or_else(|| default_exe_sibling("cache"));
+
+        let disk_cache_max_mb = env_non_empty("UNCENSOR_DISK_CACHE_MAX_MB")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or(file_cfg.disk_cache_max_mb)
+            .unwrap_or(512)
+            .min(16_384);
+
+        let log_path = env_non_empty("UNCENSOR_LOG_PATH")
+            .map(PathBuf::from)
+            .or(file_cfg.log_path)
+            .unwrap_or_else(|| default_exe_sibling("uncensor.log"));
+
+        let tray_enabled = env_non_empty("UNCENSOR_TRAY")
+            .and_then(|v| parse_bool(&v))
+            .or(file_cfg.tray_enabled)
+            .unwrap_or(true);
 
         Self {
             host,
@@ -81,12 +137,28 @@ impl Config {
             data_url,
             refresh_interval_secs,
             custom_list_path,
+            excluded_list_path,
+            overrides_path,
+            db_cache_path,
+            disk_cache_enabled,
+            disk_cache_dir,
+            disk_cache_max_mb,
+            log_path,
+            tray_enabled,
         }
     }
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn load_file_config() -> FileConfig {
@@ -103,13 +175,13 @@ fn load_file_config() -> FileConfig {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-fn default_custom_list_path() -> PathBuf {
+fn default_exe_sibling(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            return dir.join("custom_tracks.json");
+            return dir.join(name);
         }
     }
-    PathBuf::from("custom_tracks.json")
+    PathBuf::from(name)
 }
 
 fn default_output_dir() -> PathBuf {

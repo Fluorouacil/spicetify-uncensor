@@ -41,6 +41,35 @@ impl LoudnessAnalyzer {
         self.cache.lock().await.get(key).copied()
     }
 
+    pub async fn insert_cached(&self, key: String, lufs: f32) {
+        if !lufs.is_finite() || !(-45.0..=0.0).contains(&lufs) {
+            return;
+        }
+        let mut cache = self.cache.lock().await;
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, lufs);
+    }
+
+    pub async fn invalidate(&self, key: &str) {
+        self.cache.lock().await.remove(key);
+    }
+
+    pub async fn clear_cache(&self) {
+        self.cache.lock().await.clear();
+    }
+
+    pub async fn measure_bytes(&self, key: &str, bytes: bytes::Bytes) -> Result<f32, String> {
+        if bytes.is_empty() {
+            return Err("audio bytes empty".to_string());
+        }
+        self.run_deduped(key, || async move {
+            self.analyze_bytes_with_ffmpeg(bytes.to_vec()).await
+        })
+        .await
+    }
+
     pub async fn measure_hls(
         &self,
         key: &str,

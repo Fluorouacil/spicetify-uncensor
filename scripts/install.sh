@@ -3,6 +3,7 @@ set -euo pipefail
 
 AUTOSTART_MODE="ask"
 ACTION="install"
+FORCE_UPDATE=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -18,11 +19,14 @@ for arg in "$@"; do
     --disable-autostart)
       ACTION="disable-autostart"
       ;;
+    --update)
+      FORCE_UPDATE=1
+      ;;
     --uninstall)
       ACTION="uninstall"
       ;;
     -h|--help)
-      echo "Usage: $0 [--no-autostart | --enable-autostart | --disable-autostart | --uninstall]"
+      echo "Usage: $0 [--update | --no-autostart | --enable-autostart | --disable-autostart | --uninstall]"
       exit 0
       ;;
     *)
@@ -109,6 +113,36 @@ disable_autostart() {
   fi
 }
 
+stop_backend() {
+  local port="18492"
+  if [ -f "$INSTALL_DIR/config.json" ]; then
+    local parsed_port
+    parsed_port="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$INSTALL_DIR/config.json" | head -n 1 || true)"
+    if [ -n "$parsed_port" ]; then
+      port="$parsed_port"
+    fi
+  fi
+
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS -X POST --max-time 2 "http://127.0.0.1:${port}/shutdown" >/dev/null 2>&1 || true
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- --timeout=2 --post-data="" "http://127.0.0.1:${port}/shutdown" >/dev/null 2>&1 || true
+  fi
+
+  if [ "$OS" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop spicetify-uncensor.service >/dev/null 2>&1 || true
+  fi
+  pkill -f "$TARGET_BIN" >/dev/null 2>&1 || true
+}
+
+is_autostart_enabled() {
+  if [ "$OS" = "Darwin" ]; then
+    [ -f "$PLIST" ]
+  else
+    command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled spicetify-uncensor.service >/dev/null 2>&1
+  fi
+}
+
 if [ "$ACTION" = "disable-autostart" ]; then
   disable_autostart
   echo "Autostart disabled. Binary kept at '$TARGET_BIN'."
@@ -126,9 +160,7 @@ if [ "$ACTION" = "enable-autostart" ]; then
 fi
 
 if [ "$ACTION" = "uninstall" ]; then
-  if [ "$OS" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --user stop spicetify-uncensor.service >/dev/null 2>&1 || true
-  fi
+  stop_backend
   disable_autostart
   if [ "$OS" = "Linux" ]; then
     rm -f "${SERVICE_FILE:-}"
@@ -146,6 +178,15 @@ if [ "$ACTION" = "uninstall" ]; then
   rm -rf "$INSTALL_DIR"
   echo "Spicetify Uncensor uninstalled. Music in '$MUSIC_DIR' was kept."
   exit 0
+fi
+
+IS_UPDATE=0
+if [ "$FORCE_UPDATE" -eq 1 ] || [ -x "$TARGET_BIN" ]; then
+  IS_UPDATE=1
+  echo "Existing Spicetify Uncensor installation detected at '$INSTALL_DIR'."
+  echo "Updating in place (settings, track lists, overrides, and cache will be preserved)..."
+else
+  echo "Installing Spicetify Uncensor to '$INSTALL_DIR'..."
 fi
 
 mkdir -p "$INSTALL_DIR" "$MUSIC_DIR"
@@ -207,10 +248,7 @@ if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x "$INSTALL_DIR/ffmpeg" ]; then
   rm -rf "$TMP_DIR"
 fi
 
-if [ "$OS" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user stop spicetify-uncensor.service >/dev/null 2>&1 || true
-fi
-pkill -f "$TARGET_BIN" >/dev/null 2>&1 || true
+stop_backend
 
 if [ -f "$BACKEND_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
   echo "Building Rust backend (release)..."
@@ -263,7 +301,13 @@ spicetify config extensions uncensor.js
 spicetify apply
 
 if [ "$AUTOSTART_MODE" = "ask" ]; then
-  if [ -t 0 ]; then
+  if [ "$IS_UPDATE" -eq 1 ]; then
+    if is_autostart_enabled; then
+      AUTOSTART_MODE="on"
+    else
+      AUTOSTART_MODE="off"
+    fi
+  elif [ -t 0 ]; then
     read -r -p "Enable backend autostart on login? [Y/n]: " ans
     case "${ans:-y}" in
       [Nn]*) AUTOSTART_MODE="off" ;;
@@ -282,7 +326,11 @@ else
 fi
 
 echo ""
-echo "Spicetify Uncensor installed!"
+if [ "$IS_UPDATE" -eq 1 ]; then
+  echo "Spicetify Uncensor updated!"
+else
+  echo "Spicetify Uncensor installed!"
+fi
 echo "  Backend dir : $INSTALL_DIR"
 echo "  Extension   : $SPICETIFY_EXT_DIR/uncensor.js"
 echo "  Autostart   : $([ "$AUTOSTART_MODE" = "on" ] && echo "Enabled ($0 --disable-autostart to disable)" || echo "Disabled ($0 --enable-autostart to enable)")"

@@ -76,6 +76,10 @@ impl CustomTrackList {
             .any(|t| t.matches(artist, title))
     }
 
+    pub async fn len(&self) -> usize {
+        self.tracks.read().await.len()
+    }
+
     pub async fn list(&self) -> Vec<CustomTrackDto> {
         self.tracks
             .read()

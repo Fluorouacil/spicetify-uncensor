@@ -6,7 +6,7 @@ use reqwest::header::{
     USER_AGENT,
 };
 use reqwest::{Client, Response as ReqwestResponse, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -156,6 +156,7 @@ impl SoundCloudClient {
         &self,
         artist: &str,
         title: &str,
+        expected_duration_ms: Option<u64>,
     ) -> Result<Option<ResolvedStream>, String> {
         let mut session = self.ensure_session(false).await?;
         let primary_query = format!("{} - {}", artist.trim(), title.trim());
@@ -172,7 +173,7 @@ impl SoundCloudClient {
         };
 
         let mut tried_ids = HashSet::new();
-        let exact_p1 = rank_candidates(&search_res, artist, title, false);
+        let exact_p1 = rank_candidates(&search_res, artist, title, false, expected_duration_ms);
         if let Some(stream) = self
             .try_resolve_candidates(&exact_p1, title, &mut tried_ids, &mut session)
             .await
@@ -180,7 +181,7 @@ impl SoundCloudClient {
             return Ok(Some(stream));
         }
 
-        let reupload_p1 = rank_candidates(&search_res, artist, title, true);
+        let reupload_p1 = rank_candidates(&search_res, artist, title, true, expected_duration_ms);
         if let Some(stream) = self
             .try_resolve_candidates(&reupload_p1, title, &mut tried_ids, &mut session)
             .await
@@ -188,21 +189,112 @@ impl SoundCloudClient {
             return Ok(Some(stream));
         }
 
+        let merged = self
+            .query_secondary_searches(artist, title, &mut session)
+            .await;
+
+        if merged.is_empty() {
+            return Ok(None);
+        }
+
+        let exact_p2 = rank_candidates(&merged, artist, title, false, expected_duration_ms);
+        if let Some(stream) = self
+            .try_resolve_candidates(&exact_p2, title, &mut tried_ids, &mut session)
+            .await
+        {
+            return Ok(Some(stream));
+        }
+
+        let reupload_p2 = rank_candidates(&merged, artist, title, true, expected_duration_ms);
+        Ok(self
+            .try_resolve_candidates(&reupload_p2, title, &mut tried_ids, &mut session)
+            .await)
+    }
+
+    pub async fn search_candidates(
+        &self,
+        artist: &str,
+        title: &str,
+        expected_duration_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<ScCandidateDto>, String> {
+        let mut session = self.ensure_session(false).await?;
+        let primary_query = format!("{} - {}", artist.trim(), title.trim());
+        let mut pool = match self.query_search(&primary_query, &session).await {
+            Ok(col) => col,
+            Err(SearchErr::Auth) => {
+                session = self.ensure_session(true).await?;
+                self.query_search(&primary_query, &session)
+                    .await
+                    .map_err(|e| e.into_string())?
+            }
+            Err(SearchErr::Other(msg)) => return Err(msg),
+        };
+
+        let matched_primary = collect_ranked_dtos(&pool, artist, title, expected_duration_ms, limit);
+        if matched_primary.len() >= limit.min(4) {
+            return Ok(matched_primary);
+        }
+
+        let secondary = self
+            .query_secondary_searches(artist, title, &mut session)
+            .await;
+        let mut seen: HashSet<u64> = pool.iter().filter_map(|t| t.id).collect();
+        for t in secondary {
+            if t.id.is_none_or(|id| seen.insert(id)) {
+                pool.push(t);
+            }
+        }
+
+        Ok(collect_ranked_dtos(&pool, artist, title, expected_duration_ms, limit))
+    }
+
+    pub async fn resolve_by_url(&self, permalink_url: &str) -> Result<ResolvedStream, String> {
+        let mut session = self.ensure_session(false).await?;
+        let track = match self.query_resolve_url(permalink_url, &session).await {
+            Ok(t) => t,
+            Err(SearchErr::Auth) => {
+                session = self.ensure_session(true).await?;
+                self.query_resolve_url(permalink_url, &session)
+                    .await
+                    .map_err(|e| e.into_string())?
+            }
+            Err(SearchErr::Other(msg)) => return Err(msg),
+        };
+
+        if track.policy.as_deref() == Some("BLOCK") {
+            return Err("SoundCloud track is geo-blocked".to_string());
+        }
+
+        let fallback = track.title.clone().unwrap_or_else(|| "track".to_string());
+        self.resolve_track_stream(&track, &fallback, "soundcloud-override", &mut session)
+            .await
+            .ok_or_else(|| {
+                "selected SoundCloud track has only DRM-encrypted or unavailable streams".to_string()
+            })
+    }
+
+    async fn query_secondary_searches(
+        &self,
+        artist: &str,
+        title: &str,
+        session: &mut ScSession,
+    ) -> Vec<ScTrack> {
         let q_uncensored = format!("{} - {} uncensored", artist.trim(), title.trim());
         let q_rus = format!("{} - {} без цензуры", artist.trim(), title.trim());
         let (mut res_a, mut res_b) = tokio::join!(
-            self.query_search(&q_uncensored, &session),
-            self.query_search(&q_rus, &session),
+            self.query_search(&q_uncensored, session),
+            self.query_search(&q_rus, session),
         );
 
         if matches!(res_a, Err(SearchErr::Auth)) || matches!(res_b, Err(SearchErr::Auth)) {
             if let Ok(fresh) = self.ensure_session(true).await {
-                session = fresh;
+                *session = fresh;
                 if matches!(res_a, Err(SearchErr::Auth)) {
-                    res_a = self.query_search(&q_uncensored, &session).await;
+                    res_a = self.query_search(&q_uncensored, session).await;
                 }
                 if matches!(res_b, Err(SearchErr::Auth)) {
-                    res_b = self.query_search(&q_rus, &session).await;
+                    res_b = self.query_search(&q_rus, session).await;
                 }
             }
         }
@@ -218,23 +310,7 @@ impl SoundCloudClient {
                 }
             }
         }
-
-        if merged.is_empty() {
-            return Ok(None);
-        }
-
-        let exact_p2 = rank_candidates(&merged, artist, title, false);
-        if let Some(stream) = self
-            .try_resolve_candidates(&exact_p2, title, &mut tried_ids, &mut session)
-            .await
-        {
-            return Ok(Some(stream));
-        }
-
-        let reupload_p2 = rank_candidates(&merged, artist, title, true);
-        Ok(self
-            .try_resolve_candidates(&reupload_p2, title, &mut tried_ids, &mut session)
-            .await)
+        merged
     }
 
     async fn try_resolve_candidates(
@@ -251,62 +327,79 @@ impl SoundCloudClient {
                 }
             }
 
-            let track_title = track.title.as_deref().unwrap_or("");
-            let track_user = track
-                .user
-                .as_ref()
-                .and_then(|u| u.username.as_deref())
-                .unwrap_or("unknown");
+            if let Some(stream) = self
+                .resolve_track_stream(track, fallback_title, "soundcloud", session)
+                .await
+            {
+                return Some(stream);
+            }
+        }
+        None
+    }
 
-            for tc in playable_transcodings_sorted(&track.media.transcodings) {
-                let resolved_url = match self
-                    .resolve_transcoding(&tc.url, track.track_authorization.as_deref(), session)
-                    .await
-                {
-                    Ok(url) => Some(url),
-                    Err(SearchErr::Auth) => match self.ensure_session(true).await {
-                        Ok(fresh) => {
-                            *session = fresh;
-                            self.resolve_transcoding(
-                                &tc.url,
-                                track.track_authorization.as_deref(),
-                                session,
-                            )
-                            .await
-                            .ok()
-                        }
-                        Err(_) => None,
-                    },
-                    Err(SearchErr::Other(msg)) => {
-                        warn!("SoundCloud transcoding failed for '{track_title}' ({msg}), trying next");
-                        None
+    async fn resolve_track_stream(
+        &self,
+        track: &ScTrack,
+        fallback_title: &str,
+        source: &str,
+        session: &mut ScSession,
+    ) -> Option<ResolvedStream> {
+        let track_title = track.title.as_deref().unwrap_or("");
+        let track_user = track
+            .user
+            .as_ref()
+            .and_then(|u| u.username.as_deref())
+            .unwrap_or("unknown");
+
+        for tc in playable_transcodings_sorted(&track.media.transcodings) {
+            let resolved_url = match self
+                .resolve_transcoding(&tc.url, track.track_authorization.as_deref(), session)
+                .await
+            {
+                Ok(url) => Some(url),
+                Err(SearchErr::Auth) => match self.ensure_session(true).await {
+                    Ok(fresh) => {
+                        *session = fresh;
+                        self.resolve_transcoding(
+                            &tc.url,
+                            track.track_authorization.as_deref(),
+                            session,
+                        )
+                        .await
+                        .ok()
                     }
-                };
-
-                if let Some(stream_url) = resolved_url {
-                    info!(
-                        "resolved SoundCloud API track: '{}' by '{}' (plays: {})",
-                        track_title,
-                        track_user,
-                        track.playback_count.unwrap_or(0)
-                    );
-
-                    let mut http_headers = HashMap::new();
-                    http_headers.insert("User-Agent".to_string(), CHROME_UA.to_string());
-                    http_headers.insert("Referer".to_string(), "https://soundcloud.com/".to_string());
-
-                    return Some(ResolvedStream {
-                        url: stream_url,
-                        http_headers,
-                        title: if track_title.is_empty() {
-                            fallback_title.to_string()
-                        } else {
-                            track_title.to_string()
-                        },
-                        source: "soundcloud".to_string(),
-                        resolved_at: Instant::now(),
-                    });
+                    Err(_) => None,
+                },
+                Err(SearchErr::Other(msg)) => {
+                    warn!("SoundCloud transcoding failed for '{track_title}' ({msg}), trying next");
+                    None
                 }
+            };
+
+            if let Some(stream_url) = resolved_url {
+                info!(
+                    "resolved SoundCloud API track: '{}' by '{}' (plays: {})",
+                    track_title,
+                    track_user,
+                    track.playback_count.unwrap_or(0)
+                );
+
+                let mut http_headers = HashMap::new();
+                http_headers.insert("User-Agent".to_string(), CHROME_UA.to_string());
+                http_headers.insert("Referer".to_string(), "https://soundcloud.com/".to_string());
+
+                return Some(ResolvedStream {
+                    url: stream_url,
+                    http_headers,
+                    title: if track_title.is_empty() {
+                        fallback_title.to_string()
+                    } else {
+                        track_title.to_string()
+                    },
+                    permalink_url: track.permalink_url.clone(),
+                    source: source.to_string(),
+                    resolved_at: Instant::now(),
+                });
             }
         }
         None
@@ -452,6 +545,52 @@ impl SoundCloudClient {
         Ok(parsed.collection)
     }
 
+    async fn query_resolve_url(
+        &self,
+        permalink_url: &str,
+        session: &ScSession,
+    ) -> Result<ScTrack, SearchErr> {
+        let mut req = self
+            .client
+            .get("https://api-v2.soundcloud.com/resolve")
+            .query(&[
+                ("url", permalink_url),
+                ("client_id", session.client_id.as_str()),
+                ("app_locale", "en"),
+            ]);
+        if let Some(ver) = session.app_version.as_deref() {
+            req = req.query(&[("app_version", ver)]);
+        }
+
+        let resp = req
+            .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
+            .header(ORIGIN, "https://soundcloud.com")
+            .header(REFERER, "https://soundcloud.com/")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-site")
+            .send()
+            .await
+            .map_err(|e| SearchErr::Other(format!("SoundCloud resolve request failed: {e}")))?;
+
+        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(SearchErr::Auth);
+        }
+        if !resp.status().is_success() {
+            return Err(SearchErr::Other(format!(
+                "SoundCloud resolve returned {}",
+                resp.status()
+            )));
+        }
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| SearchErr::Other(format!("failed to read SoundCloud resolve body: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| SearchErr::Other(format!("invalid SoundCloud track JSON: {e}")))
+    }
+
     async fn resolve_transcoding(
         &self,
         url: &str,
@@ -558,12 +697,31 @@ struct ScPublisherMetadata {
     artist: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ScCandidateDto {
+    pub id: u64,
+    pub title: String,
+    pub uploader: String,
+    pub permalink_url: String,
+    pub duration_ms: Option<u64>,
+    pub duration_diff_ms: Option<i64>,
+    pub playback_count: u64,
+    pub likes_count: u64,
+    pub artwork_url: Option<String>,
+    pub is_exact: bool,
+    pub has_uncensored_tag: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct ScTrack {
     id: Option<u64>,
     title: Option<String>,
     user: Option<ScUser>,
     publisher_metadata: Option<ScPublisherMetadata>,
+    duration: Option<u64>,
+    full_duration: Option<u64>,
+    permalink_url: Option<String>,
+    artwork_url: Option<String>,
     playback_count: Option<u64>,
     likes_count: Option<u64>,
     policy: Option<String>,
@@ -632,11 +790,46 @@ fn playable_transcodings_sorted(transcodings: &[ScTranscoding]) -> Vec<&ScTransc
     list
 }
 
+fn duration_diff(track: &ScTrack, expected_duration_ms: Option<u64>) -> Option<i64> {
+    let exp = expected_duration_ms?;
+    let cand = track.duration.or(track.full_duration)?;
+    Some(cand as i64 - exp as i64)
+}
+
+fn duration_acceptable(track: &ScTrack, expected_duration_ms: Option<u64>) -> bool {
+    let Some(exp) = expected_duration_ms.filter(|&d| d >= 15_000) else {
+        return true;
+    };
+    let Some(cand) = track.duration.or(track.full_duration).filter(|&d| d > 0) else {
+        return true;
+    };
+    let max_diff = (exp / 4).max(20_000);
+    cand.abs_diff(exp) <= max_diff
+}
+
+fn duration_tier(track: &ScTrack, expected_duration_ms: Option<u64>) -> u8 {
+    let Some(exp) = expected_duration_ms.filter(|&d| d >= 15_000) else {
+        return 0;
+    };
+    let Some(cand) = track.duration.or(track.full_duration).filter(|&d| d > 0) else {
+        return 0;
+    };
+    let diff = cand.abs_diff(exp);
+    if diff <= 6_000 {
+        2
+    } else if diff <= 15_000 {
+        1
+    } else {
+        0
+    }
+}
+
 fn rank_candidates<'a>(
     tracks: &'a [ScTrack],
     artist: &str,
     title: &str,
     allow_reupload: bool,
+    expected_duration_ms: Option<u64>,
 ) -> Vec<&'a ScTrack> {
     let mut matches: Vec<&ScTrack> = tracks
         .iter()
@@ -645,6 +838,9 @@ fn rank_candidates<'a>(
                 return false;
             }
             if !t.media.transcodings.iter().any(is_playable_transcoding) {
+                return false;
+            }
+            if !duration_acceptable(t, expected_duration_ms) {
                 return false;
             }
             let cand_title = t.title.as_deref().unwrap_or("");
@@ -670,10 +866,12 @@ fn rank_candidates<'a>(
             .transcodings
             .iter()
             .any(|tc| is_playable_transcoding(tc) && !tc.snipped);
+        let dur_tier = duration_tier(t, expected_duration_ms);
         let uncensored_bonus =
             allow_reupload && has_uncensored_tag(t.title.as_deref().unwrap_or(""));
         std::cmp::Reverse((
             has_full,
+            dur_tier,
             uncensored_bonus,
             t.playback_count.unwrap_or(0),
             t.likes_count.unwrap_or(0),
@@ -681,6 +879,64 @@ fn rank_candidates<'a>(
     });
 
     matches
+}
+
+fn collect_ranked_dtos(
+    tracks: &[ScTrack],
+    artist: &str,
+    title: &str,
+    expected_duration_ms: Option<u64>,
+    limit: usize,
+) -> Vec<ScCandidateDto> {
+    let exact = rank_candidates(tracks, artist, title, false, expected_duration_ms);
+    let reupload = rank_candidates(tracks, artist, title, true, expected_duration_ms);
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_urls = HashSet::new();
+
+    let mut push_track = |t: &ScTrack, is_exact: bool| {
+        if out.len() >= limit {
+            return;
+        }
+        let Some(url) = t.permalink_url.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        if let Some(id) = t.id {
+            if !seen_ids.insert(id) {
+                return;
+            }
+        }
+        if !seen_urls.insert(url.to_string()) {
+            return;
+        }
+        let cand_title = t.title.clone().unwrap_or_default();
+        out.push(ScCandidateDto {
+            id: t.id.unwrap_or(0),
+            has_uncensored_tag: has_uncensored_tag(&cand_title),
+            title: cand_title,
+            uploader: t
+                .user
+                .as_ref()
+                .and_then(|u| u.username.clone())
+                .unwrap_or_else(|| "SoundCloud".to_string()),
+            permalink_url: url.to_string(),
+            duration_ms: t.duration.or(t.full_duration),
+            duration_diff_ms: duration_diff(t, expected_duration_ms),
+            playback_count: t.playback_count.unwrap_or(0),
+            likes_count: t.likes_count.unwrap_or(0),
+            artwork_url: t.artwork_url.clone(),
+            is_exact,
+        });
+    };
+
+    for t in exact {
+        push_track(t, true);
+    }
+    for t in reupload {
+        push_track(t, false);
+    }
+    out
 }
 
 fn extract_app_version(html: &str) -> Option<String> {
@@ -881,6 +1137,10 @@ mod tests {
                 publisher_metadata: Some(ScPublisherMetadata {
                     artist: Some("Pepel Nahudi".into()),
                 }),
+                duration: Some(145_000),
+                full_duration: None,
+                permalink_url: Some("https://soundcloud.com/pepel/1".into()),
+                artwork_url: None,
                 playback_count: Some(2_759),
                 likes_count: Some(100),
                 policy: Some("MONETIZE".into()),
@@ -904,6 +1164,10 @@ mod tests {
                     username: Some("kantri666".into()),
                 }),
                 publisher_metadata: None,
+                duration: Some(120_000),
+                full_duration: None,
+                permalink_url: Some("https://soundcloud.com/kantri/2".into()),
+                artwork_url: None,
                 playback_count: Some(50_000),
                 likes_count: Some(1_000),
                 policy: Some("MONETIZE".into()),
@@ -927,6 +1191,10 @@ mod tests {
                     username: Some("Pepel Nahudi".into()),
                 }),
                 publisher_metadata: None,
+                duration: Some(145_000),
+                full_duration: None,
+                permalink_url: Some("https://soundcloud.com/pepel/3".into()),
+                artwork_url: None,
                 playback_count: Some(9_000),
                 likes_count: Some(100),
                 policy: Some("MONETIZE".into()),
@@ -950,6 +1218,10 @@ mod tests {
                     username: Some("reup".into()),
                 }),
                 publisher_metadata: None,
+                duration: Some(144_000),
+                full_duration: None,
+                permalink_url: Some("https://soundcloud.com/reup/4".into()),
+                artwork_url: None,
                 playback_count: Some(1_200),
                 likes_count: Some(80),
                 policy: Some("MONETIZE".into()),
@@ -968,9 +1240,51 @@ mod tests {
             },
         ];
 
-        assert!(rank_candidates(&tracks, "Pepel Nahudi", "AUDIODRAG", false).is_empty());
-        let tier2 = rank_candidates(&tracks, "Pepel Nahudi", "AUDIODRAG", true);
+        assert!(rank_candidates(&tracks, "Pepel Nahudi", "AUDIODRAG", false, Some(145_000)).is_empty());
+        let tier2 = rank_candidates(&tracks, "Pepel Nahudi", "AUDIODRAG", true, Some(145_000));
         assert_eq!(tier2.len(), 1);
         assert_eq!(tier2[0].id, Some(4));
+    }
+
+    #[test]
+    fn rejects_snippets_and_prefers_matching_duration() {
+        let make_track = |id: u64, dur: u64, plays: u64| ScTrack {
+            id: Some(id),
+            title: Some("Отключили свет".into()),
+            user: Some(ScUser {
+                username: Some("ZOVetik".into()),
+            }),
+            publisher_metadata: None,
+            duration: Some(dur),
+            full_duration: None,
+            permalink_url: Some(format!("https://soundcloud.com/z/{id}")),
+            artwork_url: None,
+            playback_count: Some(plays),
+            likes_count: Some(10),
+            policy: Some("ALLOW".into()),
+            track_authorization: None,
+            media: ScMedia {
+                transcodings: vec![ScTranscoding {
+                    url: format!("https://api/{id}"),
+                    preset: Some("mp3_0_0".into()),
+                    snipped: false,
+                    format: Some(ScFormat {
+                        protocol: Some("progressive".into()),
+                        mime_type: Some("audio/mpeg".into()),
+                    }),
+                }],
+            },
+        };
+
+        let tracks = vec![
+            make_track(1, 30_000, 999_999),  // 30s snippet -> rejected
+            make_track(2, 165_000, 50_000),  // 15s off -> tier 1
+            make_track(3, 151_000, 10_000),  // 1s off -> tier 2
+        ];
+
+        let ranked = rank_candidates(&tracks, "ZOVetik", "Отключили свет", false, Some(150_000));
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].id, Some(3));
+        assert_eq!(ranked[1].id, Some(2));
     }
 }

@@ -1,15 +1,18 @@
 use crate::config::Config;
 use crate::hls_proxy::{HlsProxy, ManifestInfo};
+use crate::loudness::LoudnessAnalyzer;
 use crate::soundcloud::SoundCloudClient;
 use crate::streamer::ResolvedStream;
 use bytes::Bytes;
 use futures_core::Stream;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
@@ -29,6 +32,25 @@ pub struct TrackCacheStatus {
     pub active: bool,
     pub buffered_bytes: usize,
     pub duration_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheStats {
+    pub ram_bytes: usize,
+    pub ram_tracks: usize,
+    pub ram_max_bytes: usize,
+    pub disk_bytes: u64,
+    pub disk_tracks: usize,
+    pub disk_max_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskMeta {
+    content_type: String,
+    duration_sec: Option<f64>,
+    bitrate_bps: u32,
+    loudness_lufs: Option<f32>,
+    last_used_unix: u64,
 }
 
 struct TrackBufferState {
@@ -172,19 +194,34 @@ pub struct TrackCache {
     config: Arc<Config>,
     sc: Arc<SoundCloudClient>,
     hls: Arc<HlsProxy>,
+    loudness: Arc<LoudnessAnalyzer>,
     inner: Mutex<TrackCacheStore>,
     job_sem: Arc<Semaphore>,
 }
 
 impl TrackCache {
-    pub fn new(config: Arc<Config>, sc: Arc<SoundCloudClient>, hls: Arc<HlsProxy>) -> Self {
+    pub fn new(
+        config: Arc<Config>,
+        sc: Arc<SoundCloudClient>,
+        hls: Arc<HlsProxy>,
+        loudness: Arc<LoudnessAnalyzer>,
+    ) -> Self {
         Self {
             config,
             sc,
             hls,
+            loudness,
             inner: Mutex::new(TrackCacheStore::new(MAX_CACHE_BYTES)),
             job_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS)),
         }
+    }
+
+    fn disk_enabled(&self) -> bool {
+        self.config.disk_cache_enabled && self.config.disk_cache_max_mb > 0
+    }
+
+    fn disk_max_bytes(&self) -> u64 {
+        self.config.disk_cache_max_mb.saturating_mul(1024 * 1024)
     }
 
     pub async fn status(&self, key: &str) -> TrackCacheStatus {
@@ -192,40 +229,92 @@ impl TrackCache {
             let guard = self.inner.lock().await;
             guard.entries.get(key).cloned()
         };
-        let Some(entry) = entry else {
+        if let Some(entry) = entry {
+            let guard = entry.state.read().await;
+            let failed = guard.failed.is_some();
             return TrackCacheStatus {
-                cached: false,
-                active: false,
-                buffered_bytes: 0,
-                duration_sec: None,
+                cached: guard.complete && !failed,
+                active: !guard.complete && !failed,
+                buffered_bytes: guard.current_len(),
+                duration_sec: guard.duration_sec,
             };
-        };
+        }
 
-        let guard = entry.state.read().await;
-        let failed = guard.failed.is_some();
+        if self.disk_enabled() {
+            if let Some((size, meta)) = probe_disk_entry(&self.config.disk_cache_dir, key).await {
+                return TrackCacheStatus {
+                    cached: true,
+                    active: false,
+                    buffered_bytes: size,
+                    duration_sec: meta.duration_sec,
+                };
+            }
+        }
+
         TrackCacheStatus {
-            cached: guard.complete && !failed,
-            active: !guard.complete && !failed,
-            buffered_bytes: guard.current_len(),
-            duration_sec: guard.duration_sec,
+            cached: false,
+            active: false,
+            buffered_bytes: 0,
+            duration_sec: None,
         }
     }
 
     pub async fn get_completed(&self, key: &str) -> Option<Arc<CachedTrackEntry>> {
         let entry = {
             let mut guard = self.inner.lock().await;
-            let entry = guard.entries.get(key).cloned()?;
-            guard.touch_lru(key);
+            let entry = guard.entries.get(key).cloned();
+            if entry.is_some() {
+                guard.touch_lru(key);
+            }
             entry
         };
 
-        let state = entry.state.read().await;
-        if state.complete && state.failed.is_none() {
-            drop(state);
-            Some(entry)
-        } else {
-            None
+        if let Some(entry) = entry {
+            let state = entry.state.read().await;
+            if state.complete && state.failed.is_none() {
+                drop(state);
+                return Some(entry);
+            }
+            return None;
         }
+
+        if self.disk_enabled() {
+            return self.load_from_disk_into_ram(key).await;
+        }
+
+        None
+    }
+
+    async fn load_from_disk_into_ram(&self, key: &str) -> Option<Arc<CachedTrackEntry>> {
+        let (bytes, meta) = read_disk_entry(&self.config.disk_cache_dir, key).await?;
+        let len = bytes.len();
+        if len == 0 || len > MAX_SINGLE_TRACK_BYTES {
+            return None;
+        }
+
+        if let Some(lufs) = meta.loudness_lufs {
+            self.loudness.insert_cached(key.to_string(), lufs).await;
+        }
+
+        let entry = CachedTrackEntry::new();
+        {
+            let mut state = entry.state.write().await;
+            state.frozen = Some(bytes);
+            state.content_type = meta.content_type;
+            state.duration_sec = meta.duration_sec;
+            state.bitrate_bps = meta.bitrate_bps.max(32_000);
+            state.complete = true;
+        }
+        entry.bump();
+
+        let mut guard = self.inner.lock().await;
+        if let Some(existing) = guard.entries.get(key).cloned() {
+            guard.touch_lru(key);
+            return Some(existing);
+        }
+        guard.entries.insert(key.to_string(), entry.clone());
+        guard.record_completed(key, len);
+        Some(entry)
     }
 
     pub async fn get_or_start(
@@ -247,6 +336,12 @@ impl TrackCache {
         if let Some(entry) = existing {
             let is_failed = entry.state.read().await.failed.is_some();
             if !is_failed {
+                return entry;
+            }
+        }
+
+        if self.disk_enabled() {
+            if let Some(entry) = self.load_from_disk_into_ram(&key).await {
                 return entry;
             }
         }
@@ -279,6 +374,62 @@ impl TrackCache {
         });
     }
 
+    pub async fn invalidate(&self, key: &str) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.remove_key(key);
+        }
+        if self.disk_enabled() {
+            let (audio_p, meta_p) = disk_entry_paths(&self.config.disk_cache_dir, key);
+            let _ = tokio::fs::remove_file(audio_p).await;
+            let _ = tokio::fs::remove_file(meta_p).await;
+        }
+    }
+
+    pub async fn clear_all(&self) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.entries.clear();
+            guard.lru.clear();
+            guard.completed_bytes.clear();
+            guard.total_bytes = 0;
+        }
+        if self.config.disk_cache_dir.is_dir() {
+            if let Ok(mut rd) = tokio::fs::read_dir(&self.config.disk_cache_dir).await {
+                while let Ok(Some(entry)) = rd.next_entry().await {
+                    let path = entry.path();
+                    if path.is_file() {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn stats(&self) -> CacheStats {
+        let (ram_bytes, ram_tracks) = {
+            let guard = self.inner.lock().await;
+            (guard.total_bytes, guard.completed_bytes.len())
+        };
+        let (disk_bytes, disk_tracks) = if self.disk_enabled() {
+            scan_disk_usage(&self.config.disk_cache_dir).await
+        } else {
+            (0, 0)
+        };
+        CacheStats {
+            ram_bytes,
+            ram_tracks,
+            ram_max_bytes: MAX_CACHE_BYTES,
+            disk_bytes,
+            disk_tracks,
+            disk_max_bytes: if self.disk_enabled() {
+                self.disk_max_bytes()
+            } else {
+                0
+            },
+        }
+    }
+
     async fn append_bytes(&self, entry: &CachedTrackEntry, chunk: &[u8]) -> Result<(), String> {
         if chunk.is_empty() {
             return Ok(());
@@ -294,12 +445,13 @@ impl TrackCache {
         Ok(())
     }
 
-    async fn finish_entry(&self, key: &str, entry: &Arc<CachedTrackEntry>) {
-        let len = {
+    async fn finish_entry(self: &Arc<Self>, key: &str, entry: &Arc<CachedTrackEntry>) {
+        let (len, frozen_opt, content_type, duration_sec, bitrate_bps) = {
             let mut state = entry.state.write().await;
             let raw = std::mem::take(&mut state.buf);
             let len = raw.len();
-            state.frozen = Some(Bytes::from(raw));
+            let frozen = Bytes::from(raw);
+            state.frozen = Some(frozen.clone());
             state.complete = true;
             if let Some(dur) = state.duration_sec {
                 if dur > 0.0 && len > 0 {
@@ -311,17 +463,65 @@ impl TrackCache {
             } else if state.bitrate_bps > 0 && len > 0 {
                 state.duration_sec = Some((len as f64 * 8.0) / state.bitrate_bps as f64);
             }
-            len
+            (
+                len,
+                Some(frozen),
+                state.content_type.clone(),
+                state.duration_sec,
+                state.bitrate_bps,
+            )
         };
         entry.bump();
 
-        let mut guard = self.inner.lock().await;
-        if guard
-            .entries
-            .get(key)
-            .is_some_and(|e| Arc::ptr_eq(e, entry))
-        {
-            guard.record_completed(key, len);
+        let still_current = {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .entries
+                .get(key)
+                .is_some_and(|e| Arc::ptr_eq(e, entry))
+            {
+                guard.record_completed(key, len);
+                true
+            } else {
+                false
+            }
+        };
+
+        if still_current {
+            if let Some(frozen) = frozen_opt {
+                let this = self.clone();
+                let key_owned = key.to_string();
+                tokio::spawn(async move {
+                    let mut lufs = this.loudness.get_cached(&key_owned).await;
+                    if lufs.is_none() {
+                        lufs = this
+                            .loudness
+                            .measure_bytes(&key_owned, frozen.clone())
+                            .await
+                            .ok();
+                    }
+                    if this.disk_enabled() {
+                        let meta = DiskMeta {
+                            content_type,
+                            duration_sec,
+                            bitrate_bps,
+                            loudness_lufs: lufs,
+                            last_used_unix: unix_now(),
+                        };
+                        if let Err(err) = write_disk_entry(
+                            &this.config.disk_cache_dir,
+                            &key_owned,
+                            &frozen,
+                            &meta,
+                            this.disk_max_bytes(),
+                        )
+                        .await
+                        {
+                            warn!("disk cache write failed for {key_owned}: {err}");
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -807,6 +1007,156 @@ pub fn looks_like_mp3(data: &[u8], content_type: &str) -> bool {
     data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn hash_key(key: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for b in key.as_bytes() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= *b as u64;
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn disk_entry_paths(dir: &Path, key: &str) -> (PathBuf, PathBuf) {
+    let hash = hash_key(key);
+    (dir.join(format!("{hash}.bin")), dir.join(format!("{hash}.meta.json")))
+}
+
+async fn probe_disk_entry(dir: &Path, key: &str) -> Option<(usize, DiskMeta)> {
+    let (audio_p, meta_p) = disk_entry_paths(dir, key);
+    let audio_meta = tokio::fs::metadata(&audio_p).await.ok()?;
+    if !audio_meta.is_file() || audio_meta.len() == 0 {
+        return None;
+    }
+    let raw_meta = tokio::fs::read_to_string(&meta_p).await.ok()?;
+    let meta: DiskMeta = serde_json::from_str(&raw_meta).ok()?;
+    Some((audio_meta.len() as usize, meta))
+}
+
+async fn read_disk_entry(dir: &Path, key: &str) -> Option<(Bytes, DiskMeta)> {
+    let (audio_p, meta_p) = disk_entry_paths(dir, key);
+    let raw_meta = tokio::fs::read_to_string(&meta_p).await.ok()?;
+    let mut meta: DiskMeta = serde_json::from_str(&raw_meta).ok()?;
+    let bytes = tokio::fs::read(&audio_p).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    meta.last_used_unix = unix_now();
+    if let Ok(json) = serde_json::to_string(&meta) {
+        let _ = tokio::fs::write(&meta_p, json).await;
+    }
+    Some((Bytes::from(bytes), meta))
+}
+
+async fn write_disk_entry(
+    dir: &Path,
+    key: &str,
+    bytes: &[u8],
+    meta: &DiskMeta,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("create cache dir: {e}"))?;
+
+    let (audio_p, meta_p) = disk_entry_paths(dir, key);
+    let audio_tmp = audio_p.with_extension("bin.tmp");
+    let meta_tmp = meta_p.with_extension("meta.tmp");
+
+    tokio::fs::write(&audio_tmp, bytes)
+        .await
+        .map_err(|e| format!("write temp audio: {e}"))?;
+    tokio::fs::rename(&audio_tmp, &audio_p)
+        .await
+        .map_err(|e| format!("commit audio: {e}"))?;
+
+    let meta_json = serde_json::to_string(meta).map_err(|e| format!("serialize meta: {e}"))?;
+    tokio::fs::write(&meta_tmp, meta_json)
+        .await
+        .map_err(|e| format!("write temp meta: {e}"))?;
+    tokio::fs::rename(&meta_tmp, &meta_p)
+        .await
+        .map_err(|e| format!("commit meta: {e}"))?;
+
+    prune_disk_cache(dir, max_bytes, &audio_p).await;
+    Ok(())
+}
+
+async fn prune_disk_cache(dir: &Path, max_bytes: u64, protected_audio: &Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let mut items: Vec<(u64, u64, PathBuf, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("bin") {
+            continue;
+        }
+        let Ok(file_meta) = entry.metadata().await else {
+            continue;
+        };
+        let size = file_meta.len();
+        total = total.saturating_add(size);
+
+        let meta_path = path.with_extension("meta.json");
+        let last_used = tokio::fs::read_to_string(&meta_path)
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DiskMeta>(&raw).ok())
+            .map(|m| m.last_used_unix)
+            .unwrap_or(0);
+        items.push((last_used, size, path, meta_path));
+    }
+
+    if total <= max_bytes {
+        return;
+    }
+    items.sort_by_key(|(ts, _, _, _)| *ts);
+    for (_, size, audio_p, meta_p) in items {
+        if total <= max_bytes {
+            break;
+        }
+        if audio_p == protected_audio {
+            continue;
+        }
+        let _ = tokio::fs::remove_file(&audio_p).await;
+        let _ = tokio::fs::remove_file(&meta_p).await;
+        total = total.saturating_sub(size);
+    }
+}
+
+async fn scan_disk_usage(dir: &Path) -> (u64, usize) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return (0, 0);
+    };
+    let mut bytes: u64 = 0;
+    let mut count: usize = 0;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("bin") {
+            if let Ok(meta) = entry.metadata().await {
+                bytes = bytes.saturating_add(meta.len());
+                count += 1;
+            }
+        }
+    }
+    (bytes, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,5 +1221,40 @@ mod tests {
         assert!(!store.entries.contains_key("old"));
         assert!(store.entries.contains_key("new"));
         assert_eq!(store.total_bytes, 60);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_writes_reads_and_evicts_oldest() {
+        let dir = std::env::temp_dir().join(format!(
+            "spicetify_uncensor_disk_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let m1 = DiskMeta {
+            content_type: "audio/mpeg".into(),
+            duration_sec: Some(10.0),
+            bitrate_bps: 192_000,
+            loudness_lufs: Some(-9.5),
+            last_used_unix: 100,
+        };
+        let m2 = DiskMeta {
+            last_used_unix: 200,
+            ..m1.clone()
+        };
+
+        write_disk_entry(&dir, "k1", &[1u8; 60], &m1, 100)
+            .await
+            .expect("write k1");
+        write_disk_entry(&dir, "k2", &[2u8; 60], &m2, 100)
+            .await
+            .expect("write k2");
+
+        assert!(probe_disk_entry(&dir, "k1").await.is_none());
+        let (bytes, meta) = read_disk_entry(&dir, "k2").await.expect("read k2");
+        assert_eq!(bytes.len(), 60);
+        assert_eq!(meta.loudness_lufs, Some(-9.5));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

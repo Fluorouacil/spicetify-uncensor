@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::database::TrackEntry;
 
 pub fn normalize_exact(input: &str) -> String {
@@ -57,6 +58,98 @@ fn split_artists_with(input: &str, norm: fn(&str) -> String) -> Vec<String> {
         .collect()
 }
 
+pub fn phonetic_key(input: &str) -> String {
+    let lower = replace_yo(&input.to_lowercase());
+    let mut out = String::with_capacity(lower.len());
+    for ch in lower.chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        match ch {
+            'а' | 'a' => out.push('a'),
+            'б' | 'b' => out.push('b'),
+            'в' | 'v' | 'w' => out.push('v'),
+            'г' | 'g' => out.push('g'),
+            'д' | 'd' => out.push('d'),
+            'е' | 'э' | 'e' => out.push('e'),
+            'ж' => out.push_str("zh"),
+            'з' | 'z' => out.push('z'),
+            'и' | 'й' | 'ы' | 'i' | 'y' | 'j' => out.push('i'),
+            'к' | 'k' | 'q' => out.push('k'),
+            'л' | 'l' => out.push('l'),
+            'м' | 'm' => out.push('m'),
+            'н' | 'n' => out.push('n'),
+            'о' | 'o' => out.push('o'),
+            'п' | 'p' => out.push('p'),
+            'р' | 'r' => out.push('r'),
+            'с' | 's' => out.push('s'),
+            'т' | 't' => out.push('t'),
+            'у' | 'u' => out.push('u'),
+            'ф' | 'f' => out.push('f'),
+            'х' | 'h' => out.push('h'),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("ch"),
+            'ш' | 'щ' => out.push_str("sh"),
+            'ю' => out.push_str("iu"),
+            'я' => out.push_str("ia"),
+            'c' => out.push('c'),
+            'x' => out.push_str("ks"),
+            'ь' | 'ъ' => {}
+            _ if ch.is_ascii_digit() => out.push(ch),
+            _ if ch.is_alphanumeric() => out.push(ch),
+            _ => {}
+        }
+    }
+    let normalized = out
+        .replace("iy", "i")
+        .replace("yi", "i")
+        .replace("yu", "iu")
+        .replace("ya", "ia")
+        .replace("ye", "e")
+        .replace("je", "e")
+        .replace("ju", "iu")
+        .replace("ja", "ia")
+        .replace("ts", "c")
+        .replace("tc", "c")
+        .replace("shch", "sh");
+
+    let mut deduped = String::with_capacity(normalized.len());
+    let mut prev: Option<char> = None;
+    for ch in normalized.chars() {
+        if prev != Some(ch) {
+            deduped.push(ch);
+            prev = Some(ch);
+        }
+    }
+    deduped
+}
+
+fn token_eq_or_phonetic(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let pa = phonetic_key(a);
+    let pb = phonetic_key(b);
+    pa.len() >= 3 && pa == pb
+}
+
+pub fn entry_matches_artist(
+    entry_norm_artists: &[String],
+    query_artists: &[String],
+    full_query_artist: &str,
+) -> bool {
+    let artist_overlap = entry_norm_artists
+        .iter()
+        .any(|ea| query_artists.iter().any(|qa| qa == ea));
+    if artist_overlap {
+        return true;
+    }
+    !full_query_artist.is_empty() && entry_norm_artists.join(" ") == full_query_artist
+}
+
 pub fn exact_track_matches(
     req_artist: &str,
     req_title: &str,
@@ -72,7 +165,7 @@ pub fn exact_track_matches(
 
     let title_eq = |cand: &str| -> bool {
         let n = normalize_exact(cand);
-        !n.is_empty() && (n == req_title_exact || n == req_title_norm)
+        token_eq_or_phonetic(&n, &req_title_exact) || token_eq_or_phonetic(&n, &req_title_norm)
     };
 
     let req_artist_exact = normalize_exact(req_artist);
@@ -86,19 +179,30 @@ pub fn exact_track_matches(
         if n.is_empty() {
             return false;
         }
-        if !req_artist_exact.is_empty() && n == req_artist_exact {
+        if token_eq_or_phonetic(&n, &req_artist_exact) {
             return true;
         }
         let mut cand_set = split_artists_exact(cand);
         if cand_set.is_empty() || req_artist_set.is_empty() {
             return false;
         }
-        if cand_set.len() == 1 && primary_req_artist.as_deref() == Some(cand_set[0].as_str()) {
-            return true;
+        if cand_set.len() == 1 {
+            if let Some(primary) = primary_req_artist.as_deref() {
+                if token_eq_or_phonetic(&cand_set[0], primary) {
+                    return true;
+                }
+            }
         }
         cand_set.sort();
         cand_set.dedup();
-        cand_set == req_artist_set
+        if cand_set == req_artist_set {
+            return true;
+        }
+        cand_set.len() == req_artist_set.len()
+            && cand_set
+                .iter()
+                .zip(req_artist_set.iter())
+                .all(|(c, r)| token_eq_or_phonetic(c, r))
     };
 
     if title_eq(cand_title) {
@@ -282,8 +386,8 @@ pub fn uncensored_reupload_matches(
             if title.is_empty() {
                 continue;
             }
-            if stripped_spaced == format!("{artist} {title}")
-                || stripped_spaced == format!("{title} {artist}")
+            if token_eq_or_phonetic(&stripped_spaced, &format!("{artist} {title}"))
+                || token_eq_or_phonetic(&stripped_spaced, &format!("{title} {artist}"))
             {
                 return true;
             }
@@ -293,6 +397,7 @@ pub fn uncensored_reupload_matches(
     false
 }
 
+#[cfg(test)]
 pub fn find_match<'a>(
     tracks: &'a [TrackEntry],
     artist: &str,
@@ -313,14 +418,7 @@ pub fn find_match<'a>(
         if entry.norm_title != target_title {
             return false;
         }
-        let artist_overlap = entry
-            .norm_artists
-            .iter()
-            .any(|ea| query_artists.iter().any(|qa| qa == ea));
-        if artist_overlap {
-            return true;
-        }
-        !full_query_artist.is_empty() && entry.norm_artists.join(" ") == full_query_artist
+        entry_matches_artist(&entry.norm_artists, &query_artists, &full_query_artist)
     })
 }
 
@@ -600,6 +698,38 @@ mod tests {
             "Pepel Nahudi",
             "AUDIODRAG",
             "Pepel Nahudi - AUDIODRAG (clean)",
+            Some("reup"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn matches_cyrillic_and_latin_transliteration() {
+        assert!(exact_track_matches(
+            "тёмный принц",
+            "ты че обиделась",
+            "temnyy prints - ty che obidelas",
+            Some("reup"),
+            &[]
+        ));
+        assert!(exact_track_matches(
+            "Платина",
+            "Завидуют",
+            "Zaviduyut",
+            Some("Platina"),
+            &[]
+        ));
+        assert!(uncensored_reupload_matches(
+            "ЛСП",
+            "Звёзды",
+            "LSP - Zvezdy (uncensored)",
+            Some("reup"),
+            &[]
+        ));
+        assert!(!exact_track_matches(
+            "ЛСП",
+            "Звёзды",
+            "LSP - Zvezdy (speed up)",
             Some("reup"),
             &[]
         ));
