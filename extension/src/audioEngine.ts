@@ -27,7 +27,7 @@ function getAudioContext(): AudioContext | null {
   }
 }
 
-function ensureWebAudioChain(audio: HTMLAudioElement): WebAudioChain | null {
+function ensureWebAudioChain(audio: HTMLAudioElement, initialGain?: number): WebAudioChain | null {
   if (elementChains.has(audio)) {
     return elementChains.get(audio) ?? null;
   }
@@ -39,6 +39,9 @@ function ensureWebAudioChain(audio: HTMLAudioElement): WebAudioChain | null {
   try {
     const source = ctx.createMediaElementSource(audio);
     const gain = ctx.createGain();
+    if (initialGain !== undefined && Number.isFinite(initialGain)) {
+      gain.gain.value = initialGain;
+    }
     const limiter = ctx.createDynamicsCompressor();
     limiter.threshold.value = -1.0;
     limiter.knee.value = 3.0;
@@ -111,15 +114,15 @@ export class AudioEngine {
     this.audio = audio;
   }
 
-  setAudioElement(audio: HTMLAudioElement): void {
+  setAudioElement(audio: HTMLAudioElement, immediate = false): void {
     this.audio = audio;
-    this.setVolume(this.lastSlider, this.lastMuted);
+    this.setVolume(this.lastSlider, this.lastMuted, immediate);
   }
 
-  setFadeMultiplier(mult: number): void {
+  setFadeMultiplier(mult: number, immediate = false): void {
     const clamped = Number.isFinite(mult) ? Math.max(0, Math.min(1, mult)) : 1;
     this.fadeMultiplier = clamped;
-    this.setVolume(this.lastSlider, this.lastMuted);
+    this.setVolume(this.lastSlider, this.lastMuted, immediate);
   }
 
   getNormalizationSettings(): { enabled: boolean; targetLufs: number } {
@@ -154,18 +157,24 @@ export class AudioEngine {
     return Math.max(0.04, Math.min(2.5, Math.pow(10, gainDb / 20)));
   }
 
-  setVolume(slider: number, muted: boolean): void {
+  setVolume(slider: number, muted: boolean, immediate = false): void {
     this.lastSlider = slider;
     this.lastMuted = muted;
     const targetLinear = muted
       ? 0
       : Math.max(0, Math.min(2.5, spotifyVolumeCurve(slider) * this.computeStaticGain() * this.fadeMultiplier));
 
-    const chain = ensureWebAudioChain(this.audio);
+    const chain = ensureWebAudioChain(this.audio, targetLinear);
     if (chain && sharedAudioCtx) {
       this.audio.volume = 1;
       try {
-        chain.gain.gain.setTargetAtTime(targetLinear, sharedAudioCtx.currentTime, 0.012);
+        const now = sharedAudioCtx.currentTime;
+        if (immediate) {
+          chain.gain.gain.cancelScheduledValues(now);
+          chain.gain.gain.setValueAtTime(targetLinear, now);
+        } else {
+          chain.gain.gain.setTargetAtTime(targetLinear, now, 0.012);
+        }
       } catch {
         chain.gain.gain.value = targetLinear;
       }

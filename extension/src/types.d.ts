@@ -31,6 +31,7 @@ declare namespace Spicetify {
   interface PlayerData {
     item?: PlayerTrack;
     isPaused?: boolean;
+    repeat?: number;
   }
 
   interface PlayerEvent {
@@ -43,6 +44,7 @@ declare namespace Spicetify {
     function isPlaying(): boolean;
     function getProgress(): number;
     function getDuration(): number;
+    function getRepeat(): number;
     function getVolume(): number;
     function setVolume(volume: number): void;
     function getMute(): boolean;
