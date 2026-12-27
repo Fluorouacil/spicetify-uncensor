@@ -45,17 +45,27 @@ export class NowPlayingBadge {
 
   init(): void {
     this.attachToWidget();
-    this.observer = new MutationObserver(() => {
-      if (!document.getElementById(NOW_PLAYING_BADGE_ID)) {
-        this.attachToWidget();
-      }
-    });
-    this.observer.observe(document.body, { childList: true, subtree: true });
+    this.observeNarrowRoot();
 
     this.player.subscribeStatus((snap) => {
       this.latestSnap = snap;
       this.render(snap);
     });
+  }
+
+  private observeNarrowRoot(): void {
+    this.observer?.disconnect();
+    const root = document.querySelector('[data-testid="now-playing-bar"], footer') ?? document.body;
+    const isNarrow = root !== document.body;
+    this.observer = new MutationObserver(() => {
+      if (!document.getElementById(NOW_PLAYING_BADGE_ID)) {
+        this.attachToWidget();
+      }
+      if (!isNarrow && document.querySelector('[data-testid="now-playing-bar"], footer')) {
+        this.observeNarrowRoot();
+      }
+    });
+    this.observer.observe(root, { childList: true, subtree: true });
   }
 
   private attachToWidget(): void {
@@ -111,6 +121,8 @@ export class NowPlayingBadge {
   }
 }
 
+const MAX_BADGE_CACHE_ENTRIES = 2000;
+
 export class PlaylistBadges {
   private player: UncensorPlayer;
   private cache = new Map<string, boolean>();
@@ -123,10 +135,7 @@ export class PlaylistBadges {
   }
 
   init(): void {
-    this.observer = new MutationObserver(() => {
-      this.scheduleScan(250);
-    });
-    this.observer.observe(document.body, { childList: true, subtree: true });
+    this.observeMainView();
 
     this.player.subscribeListsChanged(() => {
       this.cache.clear();
@@ -135,6 +144,36 @@ export class PlaylistBadges {
     });
 
     this.scheduleScan(500);
+  }
+
+  private observeMainView(): void {
+    this.observer?.disconnect();
+    const root = document.querySelector("main, .Root__main-view") ?? document.body;
+    const isNarrow = root !== document.body;
+    this.observer = new MutationObserver((mutations) => {
+      if (!isNarrow && document.querySelector("main, .Root__main-view")) {
+        this.observeMainView();
+        this.scheduleScan(200);
+        return;
+      }
+      const hasNonBadgeMutation = mutations.some((m) => {
+        for (const n of Array.from(m.addedNodes)) {
+          if (!(n instanceof Element) || !n.classList.contains(ROW_BADGE_CLASS)) {
+            return true;
+          }
+        }
+        for (const n of Array.from(m.removedNodes)) {
+          if (!(n instanceof Element) || !n.classList.contains(ROW_BADGE_CLASS)) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (hasNonBadgeMutation) {
+        this.scheduleScan(250);
+      }
+    });
+    this.observer.observe(root, { childList: true, subtree: true });
   }
 
   private scheduleScan(delayMs: number): void {
@@ -149,6 +188,7 @@ export class PlaylistBadges {
 
   private async scanRows(): Promise<void> {
     if (this.scanning) return;
+    if (!this.player.getStatusSnapshot().backendOnline) return;
     if (!this.player.getShowPlaylistBadges() || !this.player.isEnabled()) {
       document.querySelectorAll(`.${ROW_BADGE_CLASS}`).forEach((el) => el.remove());
       return;
@@ -183,6 +223,12 @@ export class PlaylistBadges {
           const chunk = items.slice(i, i + 100);
           const results = await checkTracksBatch(chunk);
           for (const res of results) {
+            if (this.cache.size >= MAX_BADGE_CACHE_ENTRIES) {
+              const oldest = this.cache.keys().next().value;
+              if (oldest !== undefined) {
+                this.cache.delete(oldest);
+              }
+            }
             this.cache.set(res.id, res.is_censored);
           }
         }

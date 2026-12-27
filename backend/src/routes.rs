@@ -12,7 +12,10 @@ use crate::overrides::{
 use crate::proxy::{ProxyManager, ProxyTestResponse};
 use crate::soundcloud::{ScCandidateDto, SoundCloudClient};
 use crate::streamer::Streamer;
-use crate::track_cache::{parse_byte_range, stream_entry, CacheStats, TrackCache, TrackCacheStatus};
+use crate::track_cache::{
+    compute_cache_version, parse_byte_range, stream_entry, CacheStats, TrackCache,
+    TrackCacheStatus,
+};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::HeaderName;
@@ -289,10 +292,15 @@ async fn download(
     };
 
     let req = DownloadRequest {
-        artist: payload.artist,
-        title: payload.title,
+        artist: payload.artist.clone(),
+        title: payload.title.clone(),
         album: payload.album,
         cover_url,
+        override_url: state
+            .overrides
+            .get(&payload.artist, &payload.title)
+            .await
+            .map(|o| o.soundcloud_url),
     };
 
     match state.downloader.download(req).await {
@@ -367,9 +375,11 @@ async fn set_override(
     let title = payload.title.clone();
     match state.overrides.set(payload).await {
         Ok(count) => {
+            // Manual override un-excludes the track so the user's explicit choice actually plays.
+            let _ = state.excluded.remove(&artist, &title).await;
             let track_key = LoudnessAnalyzer::track_key(&artist, &title);
             state.streamer.invalidate(&artist, &title).await;
-            state.track_cache.invalidate(&track_key).await;
+            state.track_cache.invalidate_matching(&artist, &title).await;
             state.loudness.invalidate(&track_key).await;
             Ok(Json(OverrideSetResponse { count }))
         }
@@ -389,7 +399,10 @@ async fn remove_override(
             if removed {
                 let track_key = LoudnessAnalyzer::track_key(&payload.artist, &payload.title);
                 state.streamer.invalidate(&payload.artist, &payload.title).await;
-                state.track_cache.invalidate(&track_key).await;
+                state
+                    .track_cache
+                    .invalidate_matching(&payload.artist, &payload.title)
+                    .await;
                 state.loudness.invalidate(&track_key).await;
             }
             Ok(Json(CustomRemoveResponse { removed, count }))
@@ -417,6 +430,8 @@ struct ResolveResponse {
     is_hls: bool,
     cached: bool,
     is_override: bool,
+    snipped: bool,
+    cache_version: Option<String>,
     duration_sec: Option<f64>,
     loudness_lufs: Option<f32>,
 }
@@ -473,7 +488,8 @@ async fn resolve(
     let track_key = LoudnessAnalyzer::track_key(&payload.artist, &payload.title);
     let loudness_lufs = state.loudness.get_cached(&track_key).await;
     let override_entry = state.overrides.get(&payload.artist, &payload.title).await;
-    let cache_status = state.track_cache.status(&track_key).await;
+    let expected_url = override_entry.as_ref().map(|o| o.soundcloud_url.as_str());
+    let cache_status = state.track_cache.status(&track_key, expected_url).await;
 
     if cache_status.cached {
         return Ok(Json(ResolveResponse {
@@ -487,6 +503,8 @@ async fn resolve(
             is_hls: false,
             cached: true,
             is_override: override_entry.is_some(),
+            snipped: false,
+            cache_version: cache_status.cache_version,
             duration_sec: cache_status.duration_sec,
             loudness_lufs,
         }));
@@ -496,9 +514,15 @@ async fn resolve(
         Ok((resolved, is_override)) => {
             let is_hls = resolved.url.contains(".m3u8");
             let base = base_url(&state.config);
+            let cache_version = Some(compute_cache_version(
+                resolved.canonical_source_url().as_deref(),
+                0,
+            ));
 
             state.track_cache.clone().prefetch(
                 track_key.clone(),
+                payload.artist.clone(),
+                payload.title.clone(),
                 resolved.clone(),
                 base.clone(),
             );
@@ -519,6 +543,8 @@ async fn resolve(
                 is_hls,
                 cached: false,
                 is_override,
+                snipped: resolved.snipped,
+                cache_version,
                 duration_sec: cache_status.duration_sec,
                 loudness_lufs,
             }))
@@ -583,7 +609,9 @@ async fn audio_status(
     Query(query): Query<StreamQuery>,
 ) -> Json<TrackCacheStatus> {
     let track_key = LoudnessAnalyzer::track_key(&query.artist, &query.title);
-    Json(state.track_cache.status(&track_key).await)
+    let override_entry = state.overrides.get(&query.artist, &query.title).await;
+    let expected_url = override_entry.as_ref().map(|o| o.soundcloud_url.as_str());
+    Json(state.track_cache.status(&track_key, expected_url).await)
 }
 
 async fn audio_stream(
@@ -593,24 +621,31 @@ async fn audio_stream(
 ) -> Response {
     let start_sec = query.t.unwrap_or(0.0).max(0.0);
     let track_key = LoudnessAnalyzer::track_key(&query.artist, &query.title);
+    let override_entry = state.overrides.get(&query.artist, &query.title).await;
+    let expected_url = override_entry.as_ref().map(|o| o.soundcloud_url.as_str());
 
-    let entry = if let Some(completed) = state.track_cache.get_completed(&track_key).await {
+    let entry = if let Some(completed) = state
+        .track_cache
+        .get_completed(&track_key, expected_url)
+        .await
+    {
         completed
     } else {
-        let (resolved, _) = match resolve_effective(&state, &query.artist, &query.title, None).await {
-            Ok(r) => r,
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error: err }),
-                )
-                    .into_response()
-            }
-        };
+        let (resolved, _) =
+            match resolve_effective(&state, &query.artist, &query.title, query.duration_ms).await {
+                Ok(r) => r,
+                Err(err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse { error: err }),
+                    )
+                        .into_response()
+                }
+            };
         let base = base_url(&state.config);
         state
             .track_cache
-            .get_or_start(track_key, resolved, base)
+            .get_or_start(track_key, query.artist, query.title, resolved, base)
             .await
     };
 
@@ -685,7 +720,7 @@ fn set_cached_audio_headers(
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
+        HeaderValue::from_static("no-cache"),
     );
     headers.insert(
         HeaderName::from_static("x-audio-cached"),
@@ -703,6 +738,8 @@ async fn loudness(
     Query(query): Query<LoudnessQuery>,
 ) -> Json<LoudnessResponse> {
     let key = LoudnessAnalyzer::track_key(&query.artist, &query.title);
+    let override_entry = state.overrides.get(&query.artist, &query.title).await;
+    let expected_url = override_entry.as_ref().map(|o| o.soundcloud_url.as_str());
     let lufs = if query.local.unwrap_or(false) {
         if let Some(path) = find_local_file(&state.config.output_dir, &query.artist, &query.title) {
             let local_key = format!("local:{key}");
@@ -712,7 +749,7 @@ async fn loudness(
         }
     } else if let Some(cached) = state.loudness.get_cached(&key).await {
         Some(cached)
-    } else if let Some(entry) = state.track_cache.get_completed(&key).await {
+    } else if let Some(entry) = state.track_cache.get_completed(&key, expected_url).await {
         if let Some(cached) = state.loudness.get_cached(&key).await {
             Some(cached)
         } else if let Some((bytes, _, _)) = entry.snapshot_completed().await {
@@ -861,14 +898,28 @@ struct LiveQuery {
     artist: String,
     title: String,
     t: Option<f64>,
+    duration_ms: Option<u64>,
+    #[serde(rename = "v")]
+    _v: Option<String>,
 }
 
 async fn live(State(state): State<AppState>, Query(query): Query<LiveQuery>) -> Response {
     let start_sec = query.t.unwrap_or(0.0).max(0.0);
     info!("live stream request: {} - {} (t={:.2}s)", query.artist, query.title, start_sec);
+    let (resolved, _) =
+        match resolve_effective(&state, &query.artist, &query.title, query.duration_ms).await {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse { error: err }),
+                )
+                    .into_response()
+            }
+        };
     match state
         .streamer
-        .open_live_stream(&query.artist, &query.title, start_sec)
+        .open_live_stream_for(&resolved, start_sec)
         .await
     {
         Ok(stream) => {

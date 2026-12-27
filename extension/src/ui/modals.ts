@@ -476,7 +476,7 @@ async function renderListsTab(container: HTMLElement, player: UncensorPlayer): P
             await removeCustomTrack(item.artist, item.title);
             const idx = custom.indexOf(item);
             if (idx >= 0) custom.splice(idx, 1);
-            player.notifyListsChanged();
+            void player.onListsMutatedFromUi({ artist: item.artist, title: item.title });
             draw();
           });
           customList.appendChild(row);
@@ -500,7 +500,7 @@ async function renderListsTab(container: HTMLElement, player: UncensorPlayer): P
             await removeExcludedTrack(item.artist, item.title);
             const idx = excluded.indexOf(item);
             if (idx >= 0) excluded.splice(idx, 1);
-            player.notifyListsChanged();
+            void player.onListsMutatedFromUi({ artist: item.artist, title: item.title });
             draw();
           });
           exclList.appendChild(row);
@@ -528,7 +528,7 @@ async function renderListsTab(container: HTMLElement, player: UncensorPlayer): P
               await removeTrackOverride(item.artist, item.title);
               const idx = overrides.indexOf(item);
               if (idx >= 0) overrides.splice(idx, 1);
-              player.notifyListsChanged();
+              void player.onListsMutatedFromUi({ artist: item.artist, title: item.title });
               draw();
             }
           );
@@ -685,6 +685,7 @@ async function renderCacheAndLogsTab(container: HTMLElement, player: UncensorPla
     void (async () => {
       try {
         await clearBackendCache();
+        player.onCacheClearedFromUi();
         Spicetify.showNotification("Кэш аудио очищен");
         await loadStats();
       } catch (err) {
@@ -712,8 +713,10 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
   previewAudio.preload = "none";
   let previewingUrl: string | null = null;
   let activePreviewBtn: HTMLButtonElement | null = null;
+  let pausedPlayerForPreview = false;
+  let pickedVersion = false;
 
-  const stopPreview = () => {
+  const stopPreview = (resumeIfPaused = true) => {
     previewAudio.pause();
     previewAudio.removeAttribute("src");
     previewAudio.load();
@@ -722,9 +725,24 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
       activePreviewBtn = null;
     }
     previewingUrl = null;
+    if (resumeIfPaused && pausedPlayerForPreview && !pickedVersion) {
+      pausedPlayerForPreview = false;
+      try {
+        Spicetify.Player.play();
+      } catch {
+        // ignore
+      }
+    }
   };
 
-  dialog.addEventListener("close", stopPreview);
+  previewAudio.onended = () => stopPreview(true);
+  previewAudio.onerror = () => {
+    if (previewingUrl === null) return;
+    stopPreview(true);
+    Spicetify.showNotification("Не удалось загрузить превью", true);
+  };
+
+  dialog.addEventListener("close", () => stopPreview(true));
 
   const infoHint = document.createElement("div");
   infoHint.className = "uncensor-hint";
@@ -761,22 +779,28 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
   saveUrlBtn.addEventListener("click", () => {
     const url = urlInput.value.trim();
     if (!url) return;
+    pickedVersion = true;
+    stopPreview(false);
     saveUrlBtn.disabled = true;
     void player
       .applyTrackOverride(track, { soundcloud_url: url })
       .then(() => close())
       .catch((err) => {
+        pickedVersion = false;
         saveUrlBtn.disabled = false;
         Spicetify.showNotification(err instanceof Error ? err.message : String(err), true);
       });
   });
 
   resetBtn.addEventListener("click", () => {
+    pickedVersion = true;
+    stopPreview(false);
     resetBtn.disabled = true;
     void player
       .clearTrackOverride(track)
       .then(() => close())
       .catch((err) => {
+        pickedVersion = false;
         resetBtn.disabled = false;
         Spicetify.showNotification(err instanceof Error ? err.message : String(err), true);
       });
@@ -802,6 +826,7 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
     const tags: string[] = [];
     if (c.is_exact) tags.push("Точное");
     if (c.has_uncensored_tag) tags.push("Uncensored");
+    if (c.snipped) tags.push("⚠ Превью 30с");
     const diffStr =
       typeof c.duration_diff_ms === "number"
         ? ` (${c.duration_diff_ms >= 0 ? "+" : ""}${Math.round(c.duration_diff_ms / 1000)}с)`
@@ -823,16 +848,24 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
     previewBtn.textContent = "▶ Прослушать";
     previewBtn.addEventListener("click", () => {
       if (previewingUrl === c.permalink_url) {
-        stopPreview();
+        stopPreview(true);
         return;
       }
-      stopPreview();
+      stopPreview(false);
+      if (!pausedPlayerForPreview && Spicetify.Player.isPlaying()) {
+        pausedPlayerForPreview = true;
+        try {
+          Spicetify.Player.pause();
+        } catch {
+          // ignore
+        }
+      }
       previewingUrl = c.permalink_url;
       activePreviewBtn = previewBtn;
       previewBtn.textContent = "■ Стоп";
       previewAudio.src = getCandidatePreviewUrl(c.permalink_url);
       void previewAudio.play().catch(() => {
-        stopPreview();
+        stopPreview(true);
       });
     });
 
@@ -841,6 +874,8 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
     pickBtn.className = "uncensor-btn";
     pickBtn.textContent = "Выбрать";
     pickBtn.addEventListener("click", () => {
+      pickedVersion = true;
+      stopPreview(false);
       pickBtn.disabled = true;
       void player
         .applyTrackOverride(track, {
@@ -850,6 +885,7 @@ export function openVersionPickerModal(player: UncensorPlayer, track: TrackInfo)
         })
         .then(() => close())
         .catch((err) => {
+          pickedVersion = false;
           pickBtn.disabled = false;
           Spicetify.showNotification(err instanceof Error ? err.message : String(err), true);
         });

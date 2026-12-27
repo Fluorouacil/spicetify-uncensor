@@ -1,7 +1,12 @@
-use crate::matcher::{entry_matches_artist, normalize_artist, normalize_title, split_artists};
+use crate::matcher::{
+    entry_matches_artist, normalize_artist, normalize_exact, normalize_title, split_artists,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExcludedTrackDto {
@@ -137,23 +142,53 @@ pub struct TrackOverrideDto {
 #[derive(Debug, Clone)]
 struct TrackOverride {
     dto: TrackOverrideDto,
+    exact_title: String,
+    exact_artist: String,
     norm_title: String,
     norm_artists: Vec<String>,
+    sorted_artists: Vec<String>,
 }
 
 impl TrackOverride {
     fn new(dto: TrackOverrideDto) -> Self {
+        let exact_title = normalize_exact(&dto.title);
+        let exact_artist = normalize_exact(&dto.artist);
         let norm_title = normalize_title(&dto.title);
         let norm_artists = split_artists(&dto.artist);
+        let mut sorted_artists = norm_artists.clone();
+        sorted_artists.sort();
+        sorted_artists.dedup();
         Self {
             dto,
+            exact_title,
+            exact_artist,
             norm_title,
             norm_artists,
+            sorted_artists,
         }
     }
 
-    fn matches(&self, artist: &str, title: &str) -> bool {
+    fn matches_exact(&self, artist: &str, title: &str) -> bool {
+        let target_title = normalize_exact(title);
+        if target_title.is_empty() || self.exact_title != target_title {
+            return false;
+        }
+        let target_artist = normalize_exact(artist);
+        if !target_artist.is_empty() && self.exact_artist == target_artist {
+            return true;
+        }
+        let mut q_artists = split_artists(artist);
+        if q_artists.is_empty() || self.sorted_artists.is_empty() {
+            return false;
+        }
+        q_artists.sort();
+        q_artists.dedup();
+        self.sorted_artists == q_artists
+    }
+
+    fn matches_loose(&self, artist: &str, title: &str) -> bool {
         matches_key(&self.norm_title, &self.norm_artists, artist, title)
+            && !title_variant_conflicts(&self.dto.title, title)
     }
 }
 
@@ -169,12 +204,13 @@ impl TrackOverrideList {
             .and_then(|raw| serde_json::from_str::<Vec<TrackOverrideDto>>(&raw).ok())
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| {
-                !t.artist.trim().is_empty()
-                    && !t.title.trim().is_empty()
-                    && is_valid_soundcloud_url(&t.soundcloud_url)
+            .filter_map(|mut t| {
+                if t.artist.trim().is_empty() || t.title.trim().is_empty() {
+                    return None;
+                }
+                t.soundcloud_url = normalize_soundcloud_url(&t.soundcloud_url)?;
+                Some(TrackOverride::new(t))
             })
-            .map(TrackOverride::new)
             .collect();
 
         Self {
@@ -184,11 +220,13 @@ impl TrackOverrideList {
     }
 
     pub async fn get(&self, artist: &str, title: &str) -> Option<TrackOverrideDto> {
-        self.items
-            .read()
-            .await
+        let guard = self.items.read().await;
+        if let Some(exact) = guard.iter().find(|t| t.matches_exact(artist, title)) {
+            return Some(exact.dto.clone());
+        }
+        guard
             .iter()
-            .find(|t| t.matches(artist, title))
+            .find(|t| t.matches_loose(artist, title))
             .map(|t| t.dto.clone())
     }
 
@@ -208,16 +246,15 @@ impl TrackOverrideList {
     pub async fn set(&self, mut dto: TrackOverrideDto) -> Result<usize, String> {
         dto.artist = dto.artist.trim().to_string();
         dto.title = dto.title.trim().to_string();
-        dto.soundcloud_url = dto.soundcloud_url.trim().to_string();
         if dto.artist.is_empty() || dto.title.is_empty() {
             return Err("artist and title must not be empty".to_string());
         }
-        if !is_valid_soundcloud_url(&dto.soundcloud_url) {
-            return Err("soundcloud_url must be a valid https://soundcloud.com/... link".to_string());
-        }
+        dto.soundcloud_url = normalize_soundcloud_url(&dto.soundcloud_url).ok_or_else(|| {
+            "soundcloud_url must be a valid https://soundcloud.com/... link".to_string()
+        })?;
 
         let mut guard = self.items.write().await;
-        guard.retain(|t| !t.matches(&dto.artist, &dto.title));
+        guard.retain(|t| !t.matches_exact(&dto.artist, &dto.title));
         guard.push(TrackOverride::new(dto));
 
         let dtos: Vec<TrackOverrideDto> = guard.iter().map(|t| t.dto.clone()).collect();
@@ -228,7 +265,10 @@ impl TrackOverrideList {
     pub async fn remove(&self, artist: &str, title: &str) -> Result<(bool, usize), String> {
         let mut guard = self.items.write().await;
         let before = guard.len();
-        guard.retain(|t| !t.matches(artist, title));
+        guard.retain(|t| !t.matches_exact(artist, title));
+        if guard.len() == before {
+            guard.retain(|t| !t.matches_loose(artist, title));
+        }
         let removed = guard.len() < before;
         if removed {
             let dtos: Vec<TrackOverrideDto> = guard.iter().map(|t| t.dto.clone()).collect();
@@ -238,13 +278,75 @@ impl TrackOverrideList {
     }
 }
 
-pub fn is_valid_soundcloud_url(raw: &str) -> bool {
+const OVERRIDE_VARIANT_MARKERS: &[&str] = &[
+    "remix",
+    "rmx",
+    "slowed",
+    "speed up",
+    "sped up",
+    "nightcore",
+    "reverb",
+    "acoustic",
+    "live",
+    "cover",
+    "кавер",
+    "instrumental",
+    "инструментал",
+    "minus",
+    "минус",
+    "karaoke",
+    "vip",
+    "edit",
+    "radio",
+    "demo",
+    "version",
+    "версия",
+];
+
+fn title_variant_conflicts(a: &str, b: &str) -> bool {
+    let norm_a = format!(" {} ", normalize_exact(a));
+    let norm_b = format!(" {} ", normalize_exact(b));
+    OVERRIDE_VARIANT_MARKERS.iter().any(|marker| {
+        let needle = format!(" {marker} ");
+        norm_a.contains(&needle) != norm_b.contains(&needle)
+    })
+}
+
+pub fn normalize_soundcloud_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let valid_host = lower.starts_with("https://soundcloud.com/")
-        || lower.starts_with("https://m.soundcloud.com/")
-        || lower.starts_with("https://on.soundcloud.com/");
-    valid_host && trimmed.len() > "https://soundcloud.com/".len()
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        return None;
+    }
+
+    // Strip query string and fragment
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let (host_raw, path_raw) = without_query.split_once('/')?;
+
+    let host_lower = host_raw.to_ascii_lowercase();
+    let canonical_host = match host_lower.as_str() {
+        "soundcloud.com" | "www.soundcloud.com" => "soundcloud.com",
+        "m.soundcloud.com" => "m.soundcloud.com",
+        "on.soundcloud.com" => "on.soundcloud.com",
+        _ => return None,
+    };
+
+    let path = path_raw.trim_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+
+    Some(format!("https://{canonical_host}/{path}"))
+}
+
+pub fn is_valid_soundcloud_url(raw: &str) -> bool {
+    normalize_soundcloud_url(raw).is_some()
 }
 
 fn matches_key(norm_title: &str, norm_artists: &[String], artist: &str, title: &str) -> bool {
@@ -271,7 +373,8 @@ async fn persist_json<T: Serialize>(path: &Path, items: &T) -> Result<(), String
 
     let json = serde_json::to_string_pretty(items)
         .map_err(|e| format!("failed to serialize json: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     tokio::fs::write(&tmp, json)
         .await
         .map_err(|e| format!("failed to write temp json: {e}"))?;
@@ -357,6 +460,73 @@ mod tests {
         let (removed, _) = reloaded.remove("ЛСП", "Звёзды").await.expect("remove");
         assert!(removed);
         assert!(reloaded.get("ЛСП", "Звёзды").await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_soundcloud_urls() {
+        assert_eq!(
+            normalize_soundcloud_url("http://www.soundcloud.com/artist/track/?si=abc&utm_source=x#t=10"),
+            Some("https://soundcloud.com/artist/track".to_string())
+        );
+        assert_eq!(
+            normalize_soundcloud_url("HTTPS://M.SOUNDCLOUD.COM/artist/track/"),
+            Some("https://m.soundcloud.com/artist/track".to_string())
+        );
+        assert_eq!(
+            normalize_soundcloud_url("https://on.soundcloud.com/AbCdE?si=123"),
+            Some("https://on.soundcloud.com/AbCdE".to_string())
+        );
+        assert_eq!(normalize_soundcloud_url("https://soundcloud.com/"), None);
+        assert_eq!(normalize_soundcloud_url("https://youtube.com/watch?v=1"), None);
+        assert_eq!(normalize_soundcloud_url("https://soundcloud.com/a b"), None);
+        assert!(is_valid_soundcloud_url("https://www.soundcloud.com/user/song"));
+    }
+
+    #[tokio::test]
+    async fn overrides_distinguish_remix_from_original() {
+        let dir = std::env::temp_dir().join(format!(
+            "spicetify_uncensor_ovr_remix_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("track_overrides.json");
+
+        let list = TrackOverrideList::load(path);
+        list.set(TrackOverrideDto {
+            artist: "Artist".into(),
+            title: "Song".into(),
+            soundcloud_url: "https://www.soundcloud.com/a/song?si=111".into(),
+            sc_title: None,
+            sc_artist: None,
+        })
+        .await
+        .expect("set original");
+
+        list.set(TrackOverrideDto {
+            artist: "Artist".into(),
+            title: "Song (Remix)".into(),
+            soundcloud_url: "https://soundcloud.com/a/song-remix".into(),
+            sc_title: None,
+            sc_artist: None,
+        })
+        .await
+        .expect("set remix");
+
+        assert_eq!(list.len().await, 2);
+        assert_eq!(
+            list.get("Artist", "Song").await.map(|o| o.soundcloud_url),
+            Some("https://soundcloud.com/a/song".to_string())
+        );
+        assert_eq!(
+            list.get("Artist", "Song (Remix)").await.map(|o| o.soundcloud_url),
+            Some("https://soundcloud.com/a/song-remix".to_string())
+        );
+        assert_eq!(
+            list.get("Artist", "Song (Slowed)").await.map(|o| o.soundcloud_url),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,16 +2,37 @@ const STORAGE_OFFSET_DB = "spicetify-uncensor:gain-offset-db";
 const DEFAULT_TRACK_LUFS = -7.5;
 
 interface WebAudioChain {
+  source: MediaElementAudioSourceNode;
   gain: GainNode;
+  limiter: DynamicsCompressorNode;
 }
 
 let sharedAudioCtx: AudioContext | null = null;
+let resumeListenersBound = false;
 const elementChains = new WeakMap<HTMLAudioElement, WebAudioChain | null>();
+
+function bindResumeListeners(): void {
+  if (resumeListenersBound) return;
+  resumeListenersBound = true;
+  const resume = () => {
+    if (sharedAudioCtx && sharedAudioCtx.state === "suspended") {
+      void sharedAudioCtx.resume().catch(() => {});
+    }
+    if (sharedAudioCtx && sharedAudioCtx.state === "running") {
+      window.removeEventListener("pointerdown", resume, true);
+      window.removeEventListener("keydown", resume, true);
+      resumeListenersBound = false;
+    }
+  };
+  window.addEventListener("pointerdown", resume, { capture: true, passive: true });
+  window.addEventListener("keydown", resume, { capture: true, passive: true });
+}
 
 function getAudioContext(): AudioContext | null {
   if (sharedAudioCtx) {
     if (sharedAudioCtx.state === "suspended") {
       void sharedAudioCtx.resume().catch(() => {});
+      bindResumeListeners();
     }
     return sharedAudioCtx;
   }
@@ -21,10 +42,36 @@ function getAudioContext(): AudioContext | null {
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;
     sharedAudioCtx = new Ctor();
+    if (sharedAudioCtx.state === "suspended") {
+      void sharedAudioCtx.resume().catch(() => {});
+      bindResumeListeners();
+    }
     return sharedAudioCtx;
   } catch {
     return null;
   }
+}
+
+export function disposeAudioElement(audio: HTMLAudioElement): void {
+  const chain = elementChains.get(audio);
+  if (chain) {
+    try {
+      chain.source.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      chain.gain.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      chain.limiter.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+  elementChains.delete(audio);
 }
 
 function ensureWebAudioChain(audio: HTMLAudioElement, initialGain?: number): WebAudioChain | null {
@@ -53,7 +100,7 @@ function ensureWebAudioChain(audio: HTMLAudioElement, initialGain?: number): Web
     gain.connect(limiter);
     limiter.connect(ctx.destination);
 
-    const chain: WebAudioChain = { gain };
+    const chain: WebAudioChain = { source, gain, limiter };
     elementChains.set(audio, chain);
     return chain;
   } catch {
@@ -119,6 +166,14 @@ export class AudioEngine {
     this.setVolume(this.lastSlider, this.lastMuted, immediate);
   }
 
+  ensureResumed(): void {
+    getAudioContext();
+  }
+
+  dispose(): void {
+    disposeAudioElement(this.audio);
+  }
+
   setFadeMultiplier(mult: number, immediate = false): void {
     const clamped = Number.isFinite(mult) ? Math.max(0, Math.min(1, mult)) : 1;
     this.fadeMultiplier = clamped;
@@ -168,12 +223,22 @@ export class AudioEngine {
     if (chain && sharedAudioCtx) {
       this.audio.volume = 1;
       try {
+        const param = chain.gain.gain as AudioParam & {
+          cancelAndHoldAtTime?: (t: number) => AudioParam;
+        };
         const now = sharedAudioCtx.currentTime;
         if (immediate) {
-          chain.gain.gain.cancelScheduledValues(now);
-          chain.gain.gain.setValueAtTime(targetLinear, now);
+          param.cancelScheduledValues(now);
+          param.setValueAtTime(targetLinear, now);
         } else {
-          chain.gain.gain.setTargetAtTime(targetLinear, now, 0.012);
+          if (typeof param.cancelAndHoldAtTime === "function") {
+            param.cancelAndHoldAtTime(now);
+          } else {
+            const currentVal = param.value;
+            param.cancelScheduledValues(now);
+            param.setValueAtTime(currentVal, now);
+          }
+          param.setTargetAtTime(targetLinear, now, 0.012);
         }
       } catch {
         chain.gain.gain.value = targetLinear;

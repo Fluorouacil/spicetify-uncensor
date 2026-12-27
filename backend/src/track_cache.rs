@@ -1,6 +1,8 @@
 use crate::config::Config;
 use crate::hls_proxy::{HlsProxy, ManifestInfo};
 use crate::loudness::LoudnessAnalyzer;
+use crate::matcher::{entry_matches_artist, normalize_artist, normalize_title, split_artists};
+use crate::overrides::normalize_soundcloud_url;
 use crate::soundcloud::SoundCloudClient;
 use crate::streamer::ResolvedStream;
 use bytes::Bytes;
@@ -10,14 +12,17 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{info, warn};
+
+static DISK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SINGLE_TRACK_BYTES: usize = 48 * 1024 * 1024;
@@ -32,6 +37,7 @@ pub struct TrackCacheStatus {
     pub active: bool,
     pub buffered_bytes: usize,
     pub duration_sec: Option<f64>,
+    pub cache_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +57,12 @@ struct DiskMeta {
     bitrate_bps: u32,
     loudness_lufs: Option<f32>,
     last_used_unix: u64,
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 struct TrackBufferState {
@@ -59,18 +71,22 @@ struct TrackBufferState {
     content_type: String,
     bitrate_bps: u32,
     duration_sec: Option<f64>,
+    source_url: Option<String>,
+    version: String,
     complete: bool,
     failed: Option<String>,
 }
 
 impl TrackBufferState {
-    fn new() -> Self {
+    fn new(source_url: Option<String>, version: String) -> Self {
         Self {
             buf: Vec::new(),
             frozen: None,
             content_type: "audio/mpeg".to_string(),
             bitrate_bps: TRANSCODE_BITRATE_BPS,
             duration_sec: None,
+            source_url,
+            version,
             complete: false,
             failed: None,
         }
@@ -95,16 +111,39 @@ impl TrackBufferState {
     }
 }
 
+pub fn compute_cache_version(source_url: Option<&str>, fallback_gen: u64) -> String {
+    if let Some(u) = source_url.and_then(normalize_soundcloud_url).or_else(|| source_url.map(ToString::to_string)) {
+        hash_key(&u)[..12].to_string()
+    } else {
+        format!("g{fallback_gen}")
+    }
+}
+
+fn source_matches(actual: Option<&str>, expected: Option<&str>) -> bool {
+    let Some(exp_raw) = expected else {
+        return true;
+    };
+    let Some(act_raw) = actual else {
+        return false;
+    };
+    let exp_norm = normalize_soundcloud_url(exp_raw).unwrap_or_else(|| exp_raw.trim().to_string());
+    let act_norm = normalize_soundcloud_url(act_raw).unwrap_or_else(|| act_raw.trim().to_string());
+    !exp_norm.is_empty() && exp_norm == act_norm
+}
+
 pub struct CachedTrackEntry {
+    entry_gen: u64,
     state: RwLock<TrackBufferState>,
     tx: watch::Sender<u64>,
 }
 
 impl CachedTrackEntry {
-    fn new() -> Arc<Self> {
+    fn new(entry_gen: u64, source_url: Option<String>) -> Arc<Self> {
+        let version = compute_cache_version(source_url.as_deref(), entry_gen);
         let (tx, _rx) = watch::channel(0u64);
         Arc::new(Self {
-            state: RwLock::new(TrackBufferState::new()),
+            entry_gen,
+            state: RwLock::new(TrackBufferState::new(source_url, version)),
             tx,
         })
     }
@@ -132,6 +171,10 @@ impl CachedTrackEntry {
 
 struct TrackCacheStore {
     entries: HashMap<String, Arc<CachedTrackEntry>>,
+    entry_meta: HashMap<String, (String, String)>,
+    tasks: HashMap<String, (u64, AbortHandle)>,
+    invalidated_gen: HashMap<String, u64>,
+    global_clear_gen: u64,
     lru: VecDeque<String>,
     completed_bytes: HashMap<String, usize>,
     total_bytes: usize,
@@ -142,11 +185,27 @@ impl TrackCacheStore {
     fn new(max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            entry_meta: HashMap::new(),
+            tasks: HashMap::new(),
+            invalidated_gen: HashMap::new(),
+            global_clear_gen: 0,
             lru: VecDeque::new(),
             completed_bytes: HashMap::new(),
             total_bytes: 0,
             max_bytes,
         }
+    }
+
+    fn is_entry_valid(&self, key: &str, entry: &Arc<CachedTrackEntry>) -> bool {
+        if entry.entry_gen <= self.global_clear_gen {
+            return false;
+        }
+        if let Some(&inv_gen) = self.invalidated_gen.get(key) {
+            if entry.entry_gen <= inv_gen {
+                return false;
+            }
+        }
+        self.entries.get(key).is_some_and(|e| Arc::ptr_eq(e, entry))
     }
 
     fn touch_lru(&mut self, key: &str) {
@@ -158,6 +217,10 @@ impl TrackCacheStore {
 
     fn remove_key(&mut self, key: &str) {
         self.entries.remove(key);
+        self.entry_meta.remove(key);
+        if let Some((_, handle)) = self.tasks.remove(key) {
+            handle.abort();
+        }
         if let Some(pos) = self.lru.iter().position(|k| k == key) {
             self.lru.remove(pos);
         }
@@ -197,6 +260,7 @@ pub struct TrackCache {
     loudness: Arc<LoudnessAnalyzer>,
     inner: Mutex<TrackCacheStore>,
     job_sem: Arc<Semaphore>,
+    next_gen: AtomicU64,
 }
 
 impl TrackCache {
@@ -213,7 +277,12 @@ impl TrackCache {
             loudness,
             inner: Mutex::new(TrackCacheStore::new(MAX_CACHE_BYTES)),
             job_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS)),
+            next_gen: AtomicU64::new(1),
         }
+    }
+
+    fn alloc_gen(&self) -> u64 {
+        self.next_gen.fetch_add(1, Ordering::SeqCst)
     }
 
     fn disk_enabled(&self) -> bool {
@@ -224,30 +293,56 @@ impl TrackCache {
         self.config.disk_cache_max_mb.saturating_mul(1024 * 1024)
     }
 
-    pub async fn status(&self, key: &str) -> TrackCacheStatus {
+    pub async fn status(&self, key: &str, expected_source_url: Option<&str>) -> TrackCacheStatus {
         let entry = {
             let guard = self.inner.lock().await;
             guard.entries.get(key).cloned()
         };
         if let Some(entry) = entry {
-            let guard = entry.state.read().await;
-            let failed = guard.failed.is_some();
+            let (cached, active, buffered_bytes, duration_sec, version, source_ok) = {
+                let guard = entry.state.read().await;
+                let failed = guard.failed.is_some();
+                let ok = source_matches(guard.source_url.as_deref(), expected_source_url);
+                (
+                    guard.complete && !failed,
+                    !guard.complete && !failed,
+                    guard.current_len(),
+                    guard.duration_sec,
+                    guard.version.clone(),
+                    ok,
+                )
+            };
+            if source_ok {
+                return TrackCacheStatus {
+                    cached,
+                    active,
+                    buffered_bytes,
+                    duration_sec,
+                    cache_version: Some(version),
+                };
+            }
+            self.invalidate(key).await;
             return TrackCacheStatus {
-                cached: guard.complete && !failed,
-                active: !guard.complete && !failed,
-                buffered_bytes: guard.current_len(),
-                duration_sec: guard.duration_sec,
+                cached: false,
+                active: false,
+                buffered_bytes: 0,
+                duration_sec: None,
+                cache_version: None,
             };
         }
 
         if self.disk_enabled() {
             if let Some((size, meta)) = probe_disk_entry(&self.config.disk_cache_dir, key).await {
-                return TrackCacheStatus {
-                    cached: true,
-                    active: false,
-                    buffered_bytes: size,
-                    duration_sec: meta.duration_sec,
-                };
+                if source_matches(meta.source_url.as_deref(), expected_source_url) {
+                    return TrackCacheStatus {
+                        cached: true,
+                        active: false,
+                        buffered_bytes: size,
+                        duration_sec: meta.duration_sec,
+                        cache_version: Some(compute_cache_version(meta.source_url.as_deref(), 0)),
+                    };
+                }
+                self.invalidate(key).await;
             }
         }
 
@@ -256,10 +351,15 @@ impl TrackCache {
             active: false,
             buffered_bytes: 0,
             duration_sec: None,
+            cache_version: None,
         }
     }
 
-    pub async fn get_completed(&self, key: &str) -> Option<Arc<CachedTrackEntry>> {
+    pub async fn get_completed(
+        &self,
+        key: &str,
+        expected_source_url: Option<&str>,
+    ) -> Option<Arc<CachedTrackEntry>> {
         let entry = {
             let mut guard = self.inner.lock().await;
             let entry = guard.entries.get(key).cloned();
@@ -270,23 +370,40 @@ impl TrackCache {
         };
 
         if let Some(entry) = entry {
-            let state = entry.state.read().await;
-            if state.complete && state.failed.is_none() {
-                drop(state);
+            let (is_complete, source_ok) = {
+                let state = entry.state.read().await;
+                (
+                    state.complete && state.failed.is_none(),
+                    source_matches(state.source_url.as_deref(), expected_source_url),
+                )
+            };
+            if !source_ok {
+                self.invalidate(key).await;
+                return None;
+            }
+            if is_complete {
                 return Some(entry);
             }
             return None;
         }
 
         if self.disk_enabled() {
-            return self.load_from_disk_into_ram(key).await;
+            return self.load_from_disk_into_ram(key, expected_source_url).await;
         }
 
         None
     }
 
-    async fn load_from_disk_into_ram(&self, key: &str) -> Option<Arc<CachedTrackEntry>> {
+    async fn load_from_disk_into_ram(
+        &self,
+        key: &str,
+        expected_source_url: Option<&str>,
+    ) -> Option<Arc<CachedTrackEntry>> {
         let (bytes, meta) = read_disk_entry(&self.config.disk_cache_dir, key).await?;
+        if !source_matches(meta.source_url.as_deref(), expected_source_url) {
+            self.invalidate(key).await;
+            return None;
+        }
         let len = bytes.len();
         if len == 0 || len > MAX_SINGLE_TRACK_BYTES {
             return None;
@@ -296,7 +413,8 @@ impl TrackCache {
             self.loudness.insert_cached(key.to_string(), lufs).await;
         }
 
-        let entry = CachedTrackEntry::new();
+        let entry_gen = self.alloc_gen();
+        let entry = CachedTrackEntry::new(entry_gen, meta.source_url.clone());
         {
             let mut state = entry.state.write().await;
             state.frozen = Some(bytes);
@@ -313,6 +431,9 @@ impl TrackCache {
             return Some(existing);
         }
         guard.entries.insert(key.to_string(), entry.clone());
+        if let (Some(a), Some(t)) = (meta.artist, meta.title) {
+            guard.entry_meta.insert(key.to_string(), (a, t));
+        }
         guard.record_completed(key, len);
         Some(entry)
     }
@@ -320,9 +441,12 @@ impl TrackCache {
     pub async fn get_or_start(
         self: &Arc<Self>,
         key: String,
+        artist: String,
+        title: String,
         resolved: ResolvedStream,
         base_url: String,
     ) -> Arc<CachedTrackEntry> {
+        let canonical_url = resolved.canonical_source_url();
         let existing = {
             let mut guard = self.inner.lock().await;
             if let Some(entry) = guard.entries.get(&key).cloned() {
@@ -334,31 +458,59 @@ impl TrackCache {
         };
 
         if let Some(entry) = existing {
-            let is_failed = entry.state.read().await.failed.is_some();
-            if !is_failed {
+            let (is_failed, source_ok) = {
+                let state = entry.state.read().await;
+                (
+                    state.failed.is_some(),
+                    source_matches(state.source_url.as_deref(), canonical_url.as_deref()),
+                )
+            };
+            if !is_failed && source_ok {
                 return entry;
+            }
+            if !source_ok {
+                self.invalidate(&key).await;
             }
         }
 
         if self.disk_enabled() {
-            if let Some(entry) = self.load_from_disk_into_ram(&key).await {
+            if let Some(entry) = self
+                .load_from_disk_into_ram(&key, canonical_url.as_deref())
+                .await
+            {
                 return entry;
             }
         }
 
-        let entry = CachedTrackEntry::new();
+        let entry_gen = self.alloc_gen();
+        let entry = CachedTrackEntry::new(entry_gen, canonical_url);
         {
             let mut guard = self.inner.lock().await;
             guard.remove_key(&key);
             guard.entries.insert(key.clone(), entry.clone());
+            guard.entry_meta.insert(key.clone(), (artist.clone(), title.clone()));
             guard.touch_lru(&key);
         }
 
         let this = self.clone();
+        let key_clone = key.clone();
         let entry_clone = entry.clone();
-        tokio::spawn(async move {
-            produce_track(this, key, entry_clone, resolved, base_url).await;
+        let handle = tokio::spawn(async move {
+            produce_track(this, key_clone, artist, title, entry_clone, resolved, base_url).await;
         });
+
+        {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .entries
+                .get(&key)
+                .is_some_and(|e| Arc::ptr_eq(e, &entry))
+            {
+                guard.tasks.insert(key, (entry_gen, handle.abort_handle()));
+            } else {
+                handle.abort();
+            }
+        }
 
         entry
     }
@@ -366,17 +518,27 @@ impl TrackCache {
     pub fn prefetch(
         self: Arc<Self>,
         key: String,
+        artist: String,
+        title: String,
         resolved: ResolvedStream,
         base_url: String,
     ) {
         tokio::spawn(async move {
-            let _ = self.get_or_start(key, resolved, base_url).await;
+            let _ = self
+                .get_or_start(key, artist, title, resolved, base_url)
+                .await;
         });
     }
 
     pub async fn invalidate(&self, key: &str) {
+        let inv_gen = self.alloc_gen();
         {
             let mut guard = self.inner.lock().await;
+            guard.invalidated_gen.insert(key.to_string(), inv_gen);
+            if guard.invalidated_gen.len() > 1024 {
+                guard.invalidated_gen.clear();
+                guard.global_clear_gen = inv_gen;
+            }
             guard.remove_key(key);
         }
         if self.disk_enabled() {
@@ -386,10 +548,43 @@ impl TrackCache {
         }
     }
 
+    pub async fn invalidate_matching(&self, artist: &str, title: &str) {
+        let exact_key = LoudnessAnalyzer::track_key(artist, title);
+        let target_title = normalize_title(title);
+        let q_artists = split_artists(artist);
+        let full_q = normalize_artist(artist);
+
+        let mut keys_to_invalidate = vec![exact_key];
+        if !target_title.is_empty() && (!q_artists.is_empty() || !full_q.is_empty()) {
+            let guard = self.inner.lock().await;
+            for (k, (e_artist, e_title)) in &guard.entry_meta {
+                if normalize_title(e_title) == target_title {
+                    let e_artists = split_artists(e_artist);
+                    if entry_matches_artist(&e_artists, &q_artists, &full_q)
+                        && !keys_to_invalidate.contains(k)
+                    {
+                        keys_to_invalidate.push(k.clone());
+                    }
+                }
+            }
+        }
+
+        for k in keys_to_invalidate {
+            self.invalidate(&k).await;
+        }
+    }
+
     pub async fn clear_all(&self) {
+        let clear_gen = self.alloc_gen();
         {
             let mut guard = self.inner.lock().await;
+            for (_, (_, handle)) in guard.tasks.drain() {
+                handle.abort();
+            }
+            guard.global_clear_gen = clear_gen;
+            guard.invalidated_gen.clear();
             guard.entries.clear();
+            guard.entry_meta.clear();
             guard.lru.clear();
             guard.completed_bytes.clear();
             guard.total_bytes = 0;
@@ -445,8 +640,14 @@ impl TrackCache {
         Ok(())
     }
 
-    async fn finish_entry(self: &Arc<Self>, key: &str, entry: &Arc<CachedTrackEntry>) {
-        let (len, frozen_opt, content_type, duration_sec, bitrate_bps) = {
+    async fn finish_entry(
+        self: &Arc<Self>,
+        key: &str,
+        artist: String,
+        title: String,
+        entry: &Arc<CachedTrackEntry>,
+    ) {
+        let (len, frozen_opt, content_type, duration_sec, bitrate_bps, source_url) = {
             let mut state = entry.state.write().await;
             let raw = std::mem::take(&mut state.buf);
             let len = raw.len();
@@ -469,17 +670,15 @@ impl TrackCache {
                 state.content_type.clone(),
                 state.duration_sec,
                 state.bitrate_bps,
+                state.source_url.clone(),
             )
         };
         entry.bump();
 
         let still_current = {
             let mut guard = self.inner.lock().await;
-            if guard
-                .entries
-                .get(key)
-                .is_some_and(|e| Arc::ptr_eq(e, entry))
-            {
+            guard.tasks.remove(key);
+            if guard.is_entry_valid(key, entry) {
                 guard.record_completed(key, len);
                 true
             } else {
@@ -491,14 +690,27 @@ impl TrackCache {
             if let Some(frozen) = frozen_opt {
                 let this = self.clone();
                 let key_owned = key.to_string();
+                let entry_ref = entry.clone();
                 tokio::spawn(async move {
                     let mut lufs = this.loudness.get_cached(&key_owned).await;
                     if lufs.is_none() {
+                        // Only persist loudness if entry is still valid before spending ffmpeg time.
+                        let valid_before_lufs =
+                            this.inner.lock().await.is_entry_valid(&key_owned, &entry_ref);
+                        if !valid_before_lufs {
+                            return;
+                        }
                         lufs = this
                             .loudness
                             .measure_bytes(&key_owned, frozen.clone())
                             .await
                             .ok();
+                    }
+                    // Re-check right before disk commit so an invalidate() during LUFS never gets overwritten.
+                    let valid_before_write =
+                        this.inner.lock().await.is_entry_valid(&key_owned, &entry_ref);
+                    if !valid_before_write {
+                        return;
                     }
                     if this.disk_enabled() {
                         let meta = DiskMeta {
@@ -507,6 +719,9 @@ impl TrackCache {
                             bitrate_bps,
                             loudness_lufs: lufs,
                             last_used_unix: unix_now(),
+                            source_url,
+                            artist: Some(artist),
+                            title: Some(title),
                         };
                         if let Err(err) = write_disk_entry(
                             &this.config.disk_cache_dir,
@@ -549,6 +764,8 @@ impl TrackCache {
 async fn produce_track(
     cache: Arc<TrackCache>,
     key: String,
+    artist: String,
+    title: String,
     entry: Arc<CachedTrackEntry>,
     resolved: ResolvedStream,
     base_url: String,
@@ -568,7 +785,7 @@ async fn produce_track(
 
     match result {
         Ok(()) => {
-            cache.finish_entry(&key, &entry).await;
+            cache.finish_entry(&key, artist, title, &entry).await;
             let len = entry.state.read().await.current_len();
             info!("track cached in RAM ({} bytes): {}", len, resolved.title);
         }
@@ -616,7 +833,12 @@ async fn produce_mp3_hls_passthrough(
     info: &ManifestInfo,
     first_bytes: Bytes,
 ) -> Result<(), String> {
-    cache.append_bytes(entry, &first_bytes).await?;
+    let stripped_first = strip_xing_or_info_frame(strip_id3v2_prefix(&first_bytes));
+    if let Some(bps) = parse_mp3_frame_bitrate_bps(stripped_first) {
+        let mut state = entry.state.write().await;
+        state.bitrate_bps = bps;
+    }
+    cache.append_bytes(entry, stripped_first).await?;
 
     let remaining = &info.segment_ids[1..];
     let mut pending: VecDeque<JoinHandle<Result<Bytes, String>>> = VecDeque::new();
@@ -980,6 +1202,102 @@ pub fn strip_id3v2_prefix(data: &[u8]) -> &[u8] {
     }
 }
 
+pub fn parse_mp3_frame_bitrate_bps(data: &[u8]) -> Option<u32> {
+    const MPEG1_L3: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_L3: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    let limit = data.len().min(4096);
+    if limit < 4 {
+        return None;
+    }
+    for idx in 0..limit - 3 {
+        if data[idx] != 0xFF || (data[idx + 1] & 0xE0) != 0xE0 {
+            continue;
+        }
+        let version_bits = (data[idx + 1] >> 3) & 0x03;
+        let layer_bits = (data[idx + 1] >> 1) & 0x03;
+        if version_bits == 1 || layer_bits != 1 {
+            continue;
+        }
+        let bitrate_idx = ((data[idx + 2] >> 4) & 0x0F) as usize;
+        let sr_idx = ((data[idx + 2] >> 2) & 0x03) as usize;
+        if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3 {
+            continue;
+        }
+        let kbps = if version_bits == 3 {
+            MPEG1_L3[bitrate_idx]
+        } else {
+            MPEG2_L3[bitrate_idx]
+        };
+        if kbps > 0 {
+            return Some(kbps * 1000);
+        }
+    }
+    None
+}
+
+pub fn strip_xing_or_info_frame(data: &[u8]) -> &[u8] {
+    const MPEG1_L3: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_L3: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    const MPEG1_SR: [u32; 3] = [44_100, 48_000, 32_000];
+    const MPEG2_SR: [u32; 3] = [22_050, 24_000, 16_000];
+    const MPEG25_SR: [u32; 3] = [11_025, 12_000, 8_000];
+
+    let idx = find_mp3_frame_sync(data, 0);
+    if idx + 4 > data.len() {
+        return data;
+    }
+    let h1 = data[idx + 1];
+    let h2 = data[idx + 2];
+    let h3 = data[idx + 3];
+    let version_bits = (h1 >> 3) & 0x03;
+    let layer_bits = (h1 >> 1) & 0x03;
+    if version_bits == 1 || layer_bits != 1 {
+        return data;
+    }
+    let bitrate_idx = ((h2 >> 4) & 0x0F) as usize;
+    let sr_idx = ((h2 >> 2) & 0x03) as usize;
+    if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx >= 3 {
+        return data;
+    }
+    let is_mono = ((h3 >> 6) & 0x03) == 3;
+    let xing_offset = match (version_bits == 3, is_mono) {
+        (true, true) => 4 + 17,
+        (true, false) => 4 + 32,
+        (false, true) => 4 + 9,
+        (false, false) => 4 + 17,
+    };
+    if idx + xing_offset + 4 > data.len() {
+        return data;
+    }
+    let tag = &data[idx + xing_offset..idx + xing_offset + 4];
+    if tag != b"Xing" && tag != b"Info" {
+        return data;
+    }
+
+    let padding = ((h2 >> 1) & 0x01) as usize;
+    let (bitrate_bps, sample_rate, coeff) = if version_bits == 3 {
+        (MPEG1_L3[bitrate_idx] * 1000, MPEG1_SR[sr_idx], 144usize)
+    } else if version_bits == 2 {
+        (MPEG2_L3[bitrate_idx] * 1000, MPEG2_SR[sr_idx], 72usize)
+    } else {
+        (MPEG2_L3[bitrate_idx] * 1000, MPEG25_SR[sr_idx], 72usize)
+    };
+    let frame_len = (coeff * bitrate_bps as usize) / sample_rate as usize + padding;
+    if frame_len > 0 && idx + frame_len <= data.len() {
+        &data[idx + frame_len..]
+    } else {
+        data
+    }
+}
+
 pub fn find_mp3_frame_sync(data: &[u8], start: usize) -> usize {
     let end = (start + 4096).min(data.len());
     if start + 1 >= end {
@@ -1052,7 +1370,11 @@ async fn read_disk_entry(dir: &Path, key: &str) -> Option<(Bytes, DiskMeta)> {
     }
     meta.last_used_unix = unix_now();
     if let Ok(json) = serde_json::to_string(&meta) {
-        let _ = tokio::fs::write(&meta_p, json).await;
+        let seq = DISK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let meta_tmp = meta_p.with_extension(format!("meta.{}.{}.tmp", std::process::id(), seq));
+        if tokio::fs::write(&meta_tmp, json).await.is_ok() {
+            let _ = tokio::fs::rename(&meta_tmp, &meta_p).await;
+        }
     }
     Some((Bytes::from(bytes), meta))
 }
@@ -1072,8 +1394,10 @@ async fn write_disk_entry(
         .map_err(|e| format!("create cache dir: {e}"))?;
 
     let (audio_p, meta_p) = disk_entry_paths(dir, key);
-    let audio_tmp = audio_p.with_extension("bin.tmp");
-    let meta_tmp = meta_p.with_extension("meta.tmp");
+    let seq = DISK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let audio_tmp = audio_p.with_extension(format!("bin.{pid}.{seq}.tmp"));
+    let meta_tmp = meta_p.with_extension(format!("meta.{pid}.{seq}.tmp"));
 
     tokio::fs::write(&audio_tmp, bytes)
         .await
@@ -1202,11 +1526,44 @@ mod tests {
     }
 
     #[test]
+    fn parses_mp3_bitrate_and_strips_xing_frame() {
+        // MPEG1 Layer III, 128 kbps (idx=9), 44100 Hz (idx=0), stereo (mode=0)
+        // frame_len = 144 * 128000 / 44100 = 417 bytes
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB; // MPEG1, Layer III, no CRC
+        frame[2] = 0x90; // 128 kbps, 44100 Hz, no padding
+        frame[3] = 0x00; // stereo
+        frame[36..40].copy_from_slice(b"Xing");
+        let audio_tail = [0xFFu8, 0xFB, 0x90, 0x00, 0xAA, 0xBB];
+        let mut combined = frame;
+        combined.extend_from_slice(&audio_tail);
+
+        assert_eq!(parse_mp3_frame_bitrate_bps(&combined), Some(128_000));
+        assert_eq!(strip_xing_or_info_frame(&combined), &audio_tail);
+        assert_eq!(strip_xing_or_info_frame(&audio_tail), &audio_tail);
+    }
+
+    #[test]
+    fn source_url_matching_invalidates_stale_entries() {
+        assert!(source_matches(Some("https://soundcloud.com/a/b"), None));
+        assert!(source_matches(
+            Some("https://soundcloud.com/a/b"),
+            Some("https://www.soundcloud.com/a/b?si=123")
+        ));
+        assert!(!source_matches(
+            Some("https://soundcloud.com/a/old"),
+            Some("https://soundcloud.com/a/new")
+        ));
+        assert!(!source_matches(None, Some("https://soundcloud.com/a/new")));
+    }
+
+    #[test]
     fn lru_eviction_skips_active_incomplete_entries() {
         let mut store = TrackCacheStore::new(100);
-        let active = CachedTrackEntry::new();
-        let old_done = CachedTrackEntry::new();
-        let new_done = CachedTrackEntry::new();
+        let active = CachedTrackEntry::new(1, None);
+        let old_done = CachedTrackEntry::new(2, None);
+        let new_done = CachedTrackEntry::new(3, None);
 
         store.entries.insert("active".into(), active);
         store.touch_lru("active");
@@ -1237,9 +1594,13 @@ mod tests {
             bitrate_bps: 192_000,
             loudness_lufs: Some(-9.5),
             last_used_unix: 100,
+            source_url: Some("https://soundcloud.com/a/1".into()),
+            artist: Some("A".into()),
+            title: Some("1".into()),
         };
         let m2 = DiskMeta {
             last_used_unix: 200,
+            source_url: Some("https://soundcloud.com/a/2".into()),
             ..m1.clone()
         };
 
@@ -1254,7 +1615,31 @@ mod tests {
         let (bytes, meta) = read_disk_entry(&dir, "k2").await.expect("read k2");
         assert_eq!(bytes.len(), 60);
         assert_eq!(meta.loudness_lufs, Some(-9.5));
+        assert_eq!(
+            meta.source_url.as_deref(),
+            Some("https://soundcloud.com/a/2")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalidated_entry_is_rejected_by_is_entry_valid() {
+        let mut store = TrackCacheStore::new(1024);
+        let e1 = CachedTrackEntry::new(1, Some("https://soundcloud.com/a/old".into()));
+        store.entries.insert("k".into(), e1.clone());
+        assert!(store.is_entry_valid("k", &e1));
+
+        store.invalidated_gen.insert("k".into(), 2);
+        store.remove_key("k");
+        assert!(!store.is_entry_valid("k", &e1));
+
+        let e2 = CachedTrackEntry::new(3, Some("https://soundcloud.com/a/new".into()));
+        store.entries.insert("k".into(), e2.clone());
+        assert!(!store.is_entry_valid("k", &e1));
+        assert!(store.is_entry_valid("k", &e2));
+
+        store.global_clear_gen = 4;
+        assert!(!store.is_entry_valid("k", &e2));
     }
 }

@@ -1,5 +1,8 @@
 use crate::config::Config;
 use crate::hls_proxy::extract_first_variant_url;
+use crate::loudness::LoudnessAnalyzer;
+use crate::matcher::{entry_matches_artist, normalize_artist, normalize_title, split_artists};
+use crate::overrides::normalize_soundcloud_url;
 use crate::proxy::ProxyManager;
 use crate::soundcloud::SoundCloudClient;
 use bytes::Bytes;
@@ -25,8 +28,25 @@ pub struct ResolvedStream {
     pub http_headers: HashMap<String, String>,
     pub title: String,
     pub permalink_url: Option<String>,
+    pub requested_url: Option<String>,
+    pub snipped: bool,
     pub source: String,
     pub resolved_at: Instant,
+}
+
+impl ResolvedStream {
+    pub fn canonical_source_url(&self) -> Option<String> {
+        self.permalink_url
+            .as_deref()
+            .and_then(normalize_soundcloud_url)
+            .or_else(|| self.permalink_url.clone())
+            .or_else(|| {
+                self.requested_url
+                    .as_deref()
+                    .and_then(normalize_soundcloud_url)
+            })
+            .or_else(|| self.requested_url.clone())
+    }
 }
 
 pub struct ChildAudioStream {
@@ -46,7 +66,7 @@ pub struct Streamer {
     config: Arc<Config>,
     sc: Arc<SoundCloudClient>,
     proxy: Arc<ProxyManager>,
-    cache: Mutex<HashMap<String, ResolvedStream>>,
+    cache: Mutex<HashMap<String, (String, String, ResolvedStream)>>,
     m3u8_cache: Mutex<HashMap<String, (String, Instant)>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -69,7 +89,7 @@ impl Streamer {
         title: &str,
         expected_duration_ms: Option<u64>,
     ) -> Result<ResolvedStream, String> {
-        let key = format!("{}\0{}", artist.trim(), title.trim());
+        let key = LoudnessAnalyzer::track_key(artist, title);
 
         if let Some(cached) = self.get_cached(&key).await {
             return Ok(cached);
@@ -85,7 +105,14 @@ impl Streamer {
         let resolved = self
             .resolve_uncached(artist, title, expected_duration_ms)
             .await?;
-        self.cache.lock().await.insert(key, resolved.clone());
+        self.cache.lock().await.insert(
+            key,
+            (
+                artist.trim().to_string(),
+                title.trim().to_string(),
+                resolved.clone(),
+            ),
+        );
         Ok(resolved)
     }
 
@@ -95,10 +122,28 @@ impl Streamer {
         title: &str,
         permalink_url: &str,
     ) -> Result<ResolvedStream, String> {
-        let key = format!("{}\0{}", artist.trim(), title.trim());
+        let key = LoudnessAnalyzer::track_key(artist, title);
+        let target_norm = normalize_soundcloud_url(permalink_url)
+            .unwrap_or_else(|| permalink_url.trim().to_string());
+
+        let matches_target = |cached: &ResolvedStream| -> bool {
+            let p_match = cached
+                .permalink_url
+                .as_deref()
+                .and_then(normalize_soundcloud_url)
+                .as_deref()
+                == Some(target_norm.as_str());
+            let r_match = cached
+                .requested_url
+                .as_deref()
+                .and_then(normalize_soundcloud_url)
+                .as_deref()
+                == Some(target_norm.as_str());
+            p_match || r_match
+        };
 
         if let Some(cached) = self.get_cached(&key).await {
-            if cached.permalink_url.as_deref() == Some(permalink_url) {
+            if matches_target(&cached) {
                 return Ok(cached);
             }
         }
@@ -107,19 +152,39 @@ impl Streamer {
         let _guard = lock.lock().await;
 
         if let Some(cached) = self.get_cached(&key).await {
-            if cached.permalink_url.as_deref() == Some(permalink_url) {
+            if matches_target(&cached) {
                 return Ok(cached);
             }
         }
 
-        let resolved = self.sc.resolve_by_url(permalink_url).await?;
-        self.cache.lock().await.insert(key, resolved.clone());
+        let resolved = self.sc.resolve_by_url(&target_norm).await?;
+        self.cache.lock().await.insert(
+            key,
+            (
+                artist.trim().to_string(),
+                title.trim().to_string(),
+                resolved.clone(),
+            ),
+        );
         Ok(resolved)
     }
 
     pub async fn invalidate(&self, artist: &str, title: &str) {
-        let key = format!("{}\0{}", artist.trim(), title.trim());
-        self.cache.lock().await.remove(&key);
+        let key = LoudnessAnalyzer::track_key(artist, title);
+        let target_title = normalize_title(title);
+        let q_artists = split_artists(artist);
+        let full_q = normalize_artist(artist);
+        let mut guard = self.cache.lock().await;
+        guard.remove(&key);
+        if !target_title.is_empty() && (!q_artists.is_empty() || !full_q.is_empty()) {
+            guard.retain(|_, (c_artist, c_title, _)| {
+                if normalize_title(c_title) != target_title {
+                    return true;
+                }
+                let c_artists = split_artists(c_artist);
+                !entry_matches_artist(&c_artists, &q_artists, &full_q)
+            });
+        }
     }
 
     pub async fn clear_cache(&self) {
@@ -203,28 +268,162 @@ impl Streamer {
         })
     }
 
-    pub async fn open_live_stream(
+    pub async fn open_live_stream_for(
         &self,
-        artist: &str,
-        title: &str,
+        resolved: &ResolvedStream,
         start_sec: f64,
     ) -> Result<ChildAudioStream, String> {
-        let resolved = self.resolve(artist, title, None).await?;
         let is_hls = resolved.url.contains(".m3u8");
+        let proxy_url = self.proxy.effective_url().await;
+        let is_socks = proxy_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("socks5://") || u.starts_with("socks5h://"));
 
-        let sliced = if is_hls && start_sec > 0.25 {
+        // Unfold master HLS playlist if present so seeking & ffmpeg work consistently.
+        let (effective_url, manifest_opt) = if is_hls {
             match self.get_manifest(&resolved.url).await {
-                Ok(manifest) => slice_m3u8(&manifest, start_sec),
+                Ok(raw) => {
+                    if !raw.contains("#EXTINF:") && raw.contains("#EXT-X-STREAM-INF") {
+                        if let Some(variant) = extract_first_variant_url(&raw) {
+                            match self.get_manifest(&variant).await {
+                                Ok(v_manifest) => (variant, Some(v_manifest)),
+                                Err(err) => {
+                                    warn!("failed to fetch HLS variant ({err})");
+                                    (variant, None)
+                                }
+                            }
+                        } else {
+                            (resolved.url.clone(), Some(raw))
+                        }
+                    } else {
+                        (resolved.url.clone(), Some(raw))
+                    }
+                }
                 Err(err) => {
-                    warn!("failed to fetch m3u8 for fast seek ({err}), using ffmpeg fallback");
-                    None
+                    warn!("failed to fetch m3u8 ({err}), using ffmpeg fallback");
+                    (resolved.url.clone(), None)
                 }
             }
+        } else {
+            (resolved.url.clone(), None)
+        };
+
+        if is_socks {
+            return self
+                .spawn_piped_stream_via_sc(
+                    resolved,
+                    &effective_url,
+                    manifest_opt.as_deref(),
+                    start_sec,
+                )
+                .await;
+        }
+
+        let sliced = if is_hls && start_sec > 0.25 {
+            manifest_opt
+                .as_deref()
+                .and_then(|m| slice_m3u8(m, start_sec))
         } else {
             None
         };
 
-        self.spawn_ffmpeg_stream(&resolved, start_sec, sliced, None).await
+        let mut effective_resolved = resolved.clone();
+        effective_resolved.url = effective_url;
+        self.spawn_ffmpeg_stream(&effective_resolved, start_sec, sliced, None)
+            .await
+    }
+
+    async fn spawn_piped_stream_via_sc(
+        &self,
+        resolved: &ResolvedStream,
+        effective_url: &str,
+        manifest_opt: Option<&str>,
+        start_sec: f64,
+    ) -> Result<ChildAudioStream, String> {
+        let is_hls = effective_url.contains(".m3u8");
+        let (hls_urls, ss_after_input) = if is_hls {
+            let manifest = match manifest_opt {
+                Some(m) => m.to_string(),
+                None => self.get_manifest(effective_url).await?,
+            };
+            let (urls, rem) = slice_m3u8_urls(&manifest, start_sec);
+            (Some(urls), rem)
+        } else {
+            (None, start_sec.max(0.0))
+        };
+
+        let mut cmd = Command::new(&self.config.ffmpeg_path);
+        cmd.arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .arg("-probesize")
+            .arg("65536")
+            .arg("-analyzeduration")
+            .arg("500000")
+            .arg("-i")
+            .arg("pipe:0");
+
+        if ss_after_input > 0.15 {
+            cmd.arg("-ss").arg(format!("{ss_after_input:.2}"));
+        }
+
+        cmd.arg("-vn")
+            .arg("-f")
+            .arg("mp3")
+            .arg("-b:a")
+            .arg("192k")
+            .arg("pipe:1");
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", self.config.ffmpeg_path))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg stdin was not piped".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
+
+        let sc = self.sc.clone();
+        let url_owned = effective_url.to_string();
+        let headers = resolved.http_headers.clone();
+        tokio::spawn(async move {
+            if let Some(urls) = hls_urls {
+                for seg_url in urls {
+                    let Ok((bytes, _)) = sc.fetch_bytes(&seg_url).await else {
+                        break;
+                    };
+                    if stdin.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            } else if let Ok(mut resp) = sc.proxy_stream(&url_owned, None, &headers).await {
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if stdin.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        Ok(ChildAudioStream {
+            _child: child,
+            inner: ReaderStream::new(stdout),
+        })
     }
 
     async fn spawn_ffmpeg_stream(
@@ -367,12 +566,16 @@ impl Streamer {
         let guard = self.cache.lock().await;
         guard
             .get(key)
+            .map(|(_, _, entry)| entry)
             .filter(|entry| entry.resolved_at.elapsed() < CACHE_TTL)
             .cloned()
     }
 
     async fn track_lock(&self, key: &str) -> Arc<Mutex<()>> {
         let mut map = self.locks.lock().await;
+        if map.len() > 128 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -524,6 +727,66 @@ fn slice_m3u8(manifest: &str, start_sec: f64) -> Option<(String, f64)> {
     }
 
     Some((out, remainder))
+}
+
+fn slice_m3u8_urls(manifest: &str, start_sec: f64) -> (Vec<String>, f64) {
+    let mut init_url: Option<String> = None;
+    let mut segments: Vec<(f64, String)> = Vec::new();
+    let mut current_dur: Option<f64> = None;
+
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXT-X-MAP:") {
+            if let Some((_, rest)) = line.split_once("URI=\"") {
+                if let Some((uri, _)) = rest.split_once('"') {
+                    init_url = Some(uri.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
+            current_dur = rest
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok());
+        } else if !trimmed.starts_with('#')
+            && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        {
+            segments.push((current_dur.take().unwrap_or(0.0), trimmed.to_string()));
+        }
+    }
+
+    let mut urls = Vec::new();
+    if let Some(init) = init_url {
+        urls.push(init);
+    }
+
+    if start_sec <= 0.25 {
+        for (_, u) in segments {
+            urls.push(u);
+        }
+        return (urls, 0.0);
+    }
+
+    let mut elapsed = 0.0f64;
+    let mut start_idx = 0usize;
+    let mut found = false;
+    for (idx, (dur, _)) in segments.iter().enumerate() {
+        if elapsed + dur > start_sec {
+            start_idx = idx;
+            found = true;
+            break;
+        }
+        elapsed += dur;
+    }
+
+    if !found {
+        return (urls, 0.0);
+    }
+
+    let remainder = (start_sec - elapsed).max(0.0);
+    for (_, u) in segments.into_iter().skip(start_idx) {
+        urls.push(u);
+    }
+    (urls, remainder)
 }
 
 #[cfg(test)]

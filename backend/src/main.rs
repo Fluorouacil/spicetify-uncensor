@@ -103,6 +103,7 @@ async fn main() {
             db.clone(),
             track_cache.clone(),
             streamer.clone(),
+            loudness.clone(),
             shutdown_tx.clone(),
         ))
     } else {

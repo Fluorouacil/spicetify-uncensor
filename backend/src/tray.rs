@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod imp {
     use crate::database::TrackDatabase;
+    use crate::loudness::LoudnessAnalyzer;
     use crate::streamer::Streamer;
     use crate::track_cache::TrackCache;
     use std::ffi::OsStr;
@@ -58,6 +59,7 @@ mod imp {
         db: Arc<TrackDatabase>,
         track_cache: Arc<TrackCache>,
         streamer: Arc<Streamer>,
+        loudness: Arc<LoudnessAnalyzer>,
         shutdown_tx: watch::Sender<bool>,
     }
 
@@ -131,9 +133,11 @@ mod imp {
                         CMD_CLEAR_CACHE => {
                             let tc = ctx.track_cache.clone();
                             let st = ctx.streamer.clone();
+                            let ln = ctx.loudness.clone();
                             ctx.rt.spawn(async move {
                                 tc.clear_all().await;
                                 st.clear_cache().await;
+                                ln.clear_cache().await;
                             });
                         }
                         CMD_OPEN_LOG => shell_open(&ctx.log_path),
@@ -212,6 +216,7 @@ mod imp {
         db: Arc<TrackDatabase>,
         track_cache: Arc<TrackCache>,
         streamer: Arc<Streamer>,
+        loudness: Arc<LoudnessAnalyzer>,
         shutdown_tx: watch::Sender<bool>,
     ) -> TrayHandle {
         let app_dir = std::env::current_exe()
@@ -267,6 +272,7 @@ mod imp {
                 db,
                 track_cache,
                 streamer,
+                loudness,
                 shutdown_tx,
             });
             TRAY_CTX = Box::into_raw(ctx);
@@ -312,6 +318,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use crate::database::TrackDatabase;
+    use crate::loudness::LoudnessAnalyzer;
     use crate::streamer::Streamer;
     use crate::track_cache::TrackCache;
     use std::path::PathBuf;
@@ -328,6 +335,7 @@ mod imp {
         _db: Arc<TrackDatabase>,
         _track_cache: Arc<TrackCache>,
         _streamer: Arc<Streamer>,
+        _loudness: Arc<LoudnessAnalyzer>,
         _shutdown_tx: watch::Sender<bool>,
     ) -> TrayHandle {
         TrayHandle

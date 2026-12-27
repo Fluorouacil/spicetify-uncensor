@@ -20,6 +20,7 @@ import {
 import {
   AudioEngine,
   computeSpotifyFadeSlider,
+  disposeAudioElement,
   readGainOffsetDb,
   writeGainOffsetDb,
 } from "./audioEngine";
@@ -61,6 +62,7 @@ interface PreloadedTrack {
   matchedTitle?: string | null;
   matchedUrl?: string | null;
   isOverride?: boolean;
+  cacheVersion?: string | null;
   ready: boolean;
 }
 
@@ -168,6 +170,9 @@ export class UncensorPlayer {
   private streamOffsetSec = 0;
   private lastSeekAtMs = 0;
   private lastRestoredAtMs = 0;
+  private lastSpotifyVolSetAtMs = 0;
+  private recoverTimers: number[] = [];
+  private currentCacheVersion: string | null = null;
   private seekDebounceTimer: number | null = null;
   private pendingSeekTargetSec: number | null = null;
   private isHoldingPlayback = false;
@@ -258,6 +263,19 @@ export class UncensorPlayer {
       this.syncProgress();
     });
 
+    const restoreOnUnload = () => {
+      if (this.didMuteSpotify && !this.userMuted && this.savedVolume > 0.001) {
+        try {
+          Spicetify.Player.setVolume(this.savedVolume);
+          localStorage.removeItem(STORAGE_MUTED_BY_US);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener("beforeunload", restoreOnUnload);
+    window.addEventListener("pagehide", restoreOnUnload);
+
     if (Spicetify.Player.data?.item) {
       void this.onSongChange();
     }
@@ -286,6 +304,46 @@ export class UncensorPlayer {
         // ignore listener error
       }
     }
+  }
+
+  async onListsMutatedFromUi(affectedTrack?: { artist: string; title: string }): Promise<void> {
+    if (affectedTrack) {
+      const dummy: TrackInfo = {
+        uri: "",
+        artist: affectedTrack.artist,
+        title: affectedTrack.title,
+      };
+      if (this.preloaded && isSameTrack(this.preloaded.track, dummy)) {
+        this.prefetchedUris.delete(this.preloaded.uri);
+        this.disposePreloaded();
+      }
+      this.notifyListsChanged();
+      const current = extractCurrentTrack();
+      if (current && isSameTrack(current, dummy) && this.enabled) {
+        this.prefetchedUris.delete(current.uri);
+        await this.onSongChange();
+      }
+      return;
+    }
+    this.disposePreloaded();
+    this.prefetchedUris.clear();
+    this.notifyListsChanged();
+  }
+
+  onCacheClearedFromUi(): void {
+    this.disposePreloaded();
+    this.prefetchedUris.clear();
+    this.currentCacheVersion = null;
+  }
+
+  private rememberPrefetchedUri(uri: string): void {
+    if (this.prefetchedUris.size >= 200) {
+      const oldest = this.prefetchedUris.values().next().value;
+      if (oldest !== undefined) {
+        this.prefetchedUris.delete(oldest);
+      }
+    }
+    this.prefetchedUris.add(uri);
   }
 
   getStatusSnapshot(): PlayerStatusSnapshot {
@@ -747,18 +805,13 @@ export class UncensorPlayer {
     );
   }
 
-  private updateVolumeFromPointer(e: PointerEvent, bar: Element, slider: Element): void {
+  private updateVolumeFromPointer(e: PointerEvent, _bar: Element, slider: Element): void {
     const rect = slider.getBoundingClientRect();
-    const isVertical =
-      rect.height > rect.width ||
-      bar.classList.contains("j8ZGtvdoatm8_Tvb64wj") ||
-      Boolean(bar.querySelector(".lCZwVg96PrkcqoLysUSz"));
-    let ratio = 0;
-    if (isVertical && rect.height > 0) {
-      ratio = 1 - (e.clientY - rect.top) / rect.height;
-    } else if (rect.width > 0) {
-      ratio = (e.clientX - rect.left) / rect.width;
-    }
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const isVertical = rect.height > rect.width;
+    const ratio = isVertical
+      ? 1 - (e.clientY - rect.top) / rect.height
+      : (e.clientX - rect.left) / rect.width;
     this.setVirtualVolume(ratio);
   }
 
@@ -828,6 +881,18 @@ export class UncensorPlayer {
     btn.appendChild(icon);
   }
 
+  private setSpotifyVolumeRaw(vol: number): void {
+    this.lastSpotifyVolSetAtMs = Date.now();
+    Spicetify.Player.setVolume(Math.max(0, Math.min(1, vol)));
+  }
+
+  private clearRecoverTimers(): void {
+    for (const id of this.recoverTimers) {
+      clearTimeout(id);
+    }
+    this.recoverTimers = [];
+  }
+
   private recoverStuckMute(): void {
     try {
       const wasMutedByUs = localStorage.getItem(STORAGE_MUTED_BY_US) === "1";
@@ -836,23 +901,52 @@ export class UncensorPlayer {
       if (Number.isFinite(storedVol) && storedVol > 0.001 && storedVol <= 1) {
         this.savedVolume = storedVol;
       }
-      if (wasMutedByUs && Spicetify.Player.getVolume() <= 0.001) {
-        Spicetify.Player.setVolume(this.savedVolume);
-      }
-      localStorage.removeItem(STORAGE_MUTED_BY_US);
+      if (!wasMutedByUs) return;
+
+      this.lastRestoredAtMs = Date.now();
+      const targetVol = this.savedVolume;
+      const attemptRestore = (isFinal: boolean) => {
+        if (this.didMuteSpotify) return;
+        const cur = Spicetify.Player.getVolume();
+        if (cur <= 0.001) {
+          this.setSpotifyVolumeRaw(targetVol);
+        }
+        if (isFinal || Spicetify.Player.getVolume() > 0.001) {
+          try {
+            localStorage.removeItem(STORAGE_MUTED_BY_US);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      attemptRestore(false);
+      this.clearRecoverTimers();
+      this.recoverTimers.push(window.setTimeout(() => attemptRestore(false), 350));
+      this.recoverTimers.push(window.setTimeout(() => attemptRestore(true), 1500));
     } catch {
       // ignore storage access errors
     }
   }
 
   private muteSpotify(): void {
+    this.clearRecoverTimers();
+    const now = Date.now();
     if (!this.didMuteSpotify) {
       const currentVol = Spicetify.Player.getVolume();
-      if (currentVol > 0.001) {
+      const volIsFresh =
+        now - this.lastSpotifyVolSetAtMs > 500 && now - this.lastRestoredAtMs > 500;
+      if (currentVol > 0.001 && volIsFresh) {
         this.savedVolume = currentVol;
         this.userMuted = false;
         this.persistSavedVolume(currentVol);
-      } else if (Date.now() - this.lastRestoredAtMs > 1500) {
+      } else if (
+        currentVol <= 0.001 &&
+        now - this.lastRestoredAtMs > 2500 &&
+        now - this.lastSpotifyVolSetAtMs > 2500 &&
+        typeof Spicetify.Player.getMute === "function" &&
+        Spicetify.Player.getMute() === true
+      ) {
         this.userMuted = true;
       }
       this.didMuteSpotify = true;
@@ -863,7 +957,7 @@ export class UncensorPlayer {
       }
     }
     if (!this.isFadingSpotifyVolume) {
-      Spicetify.Player.setVolume(0);
+      this.setSpotifyVolumeRaw(0);
     }
     this.syncVolumeBarUi();
   }
@@ -881,10 +975,10 @@ export class UncensorPlayer {
     this.syncVolumeBarUi();
     if (!this.userMuted && this.savedVolume > 0.001) {
       const restoreTo = this.savedVolume;
-      Spicetify.Player.setVolume(restoreTo);
+      this.setSpotifyVolumeRaw(restoreTo);
       window.setTimeout(() => {
         if (!this.didMuteSpotify && !this.userMuted && Spicetify.Player.getVolume() <= 0.001) {
-          Spicetify.Player.setVolume(restoreTo);
+          this.setSpotifyVolumeRaw(restoreTo);
         }
       }, 180);
     }
@@ -1031,6 +1125,7 @@ export class UncensorPlayer {
       this.preloaded.audio.pause();
       this.preloaded.audio.removeAttribute("src");
       this.preloaded.audio.load();
+      disposeAudioElement(this.preloaded.audio);
       this.preloaded = null;
     }
   }
@@ -1048,27 +1143,30 @@ export class UncensorPlayer {
       URL.revokeObjectURL(this.outgoingMseObjectUrl);
       this.outgoingMseObjectUrl = null;
     }
+    if (this.outgoingEngine) {
+      this.outgoingEngine.dispose();
+      this.outgoingEngine = null;
+    }
     if (this.outgoingAudio) {
+      disposeAudioElement(this.outgoingAudio);
       this.outgoingAudio.pause();
       this.outgoingAudio.removeAttribute("src");
       this.outgoingAudio.load();
       this.outgoingAudio = null;
     }
-    this.outgoingEngine = null;
     if (snapIncomingFull) {
       this.engine.setFadeMultiplier(1);
     }
-    const prevDir = this.crossfadeSpotifyDirection;
     this.crossfadeSpotifyDirection = "none";
     this.crossfadeLastSpotifySec = null;
     this.crossfadeLastSpotifyAtMs = 0;
 
     if (this.isFadingSpotifyVolume) {
       this.isFadingSpotifyVolume = false;
-      if (prevDir === "in" && !this.isReplacing && this.didMuteSpotify) {
+      if (!this.isReplacing && this.didMuteSpotify) {
         this.restoreSpotifyVolume();
       } else if (this.didMuteSpotify && this.isReplacing) {
-        Spicetify.Player.setVolume(0);
+        this.setSpotifyVolumeRaw(0);
       }
     }
   }
@@ -1148,7 +1246,7 @@ export class UncensorPlayer {
         return;
       }
       lastSentSpotifyVol = clamped;
-      Spicetify.Player.setVolume(clamped);
+      this.setSpotifyVolumeRaw(clamped);
     };
 
     const step = (outP: number, inP: number, forceVol: boolean) => {
@@ -1215,13 +1313,17 @@ export class UncensorPlayer {
           URL.revokeObjectURL(this.outgoingMseObjectUrl);
           this.outgoingMseObjectUrl = null;
         }
+        if (this.outgoingEngine) {
+          this.outgoingEngine.dispose();
+          this.outgoingEngine = null;
+        }
         if (this.outgoingAudio) {
+          disposeAudioElement(this.outgoingAudio);
           this.outgoingAudio.pause();
           this.outgoingAudio.removeAttribute("src");
           this.outgoingAudio.load();
           this.outgoingAudio = null;
         }
-        this.outgoingEngine = null;
         this.engine.setFadeMultiplier(1);
         this.isFadingSpotifyVolume = false;
         this.crossfadeSpotifyDirection = "none";
@@ -1229,7 +1331,7 @@ export class UncensorPlayer {
         this.crossfadeLastSpotifyAtMs = 0;
 
         if (opts.spotifyFade === "out") {
-          Spicetify.Player.setVolume(0);
+          this.setSpotifyVolumeRaw(0);
         }
         opts.onDone?.();
       }
@@ -1337,7 +1439,13 @@ export class UncensorPlayer {
 
       this.audio.src = isLocal
         ? getStreamUrl(track.artist, track.title)
-        : getCachedAudioUrl(track.artist, track.title);
+        : getCachedAudioUrl(
+            track.artist,
+            track.title,
+            undefined,
+            this.currentCacheVersion,
+            track.durationMs
+          );
       if (this.audio.readyState >= 1) {
         onReady();
       } else {
@@ -1442,7 +1550,15 @@ export class UncensorPlayer {
         const preJumpRemaining =
           preJumpSec !== null && durSec > 1 ? durSec - preJumpSec : spotifyRemainingSec;
         const repeatFadeSec = this.computeNaturalFadeSec(preJumpRemaining);
-        if (wasAudioPlaying && repeatFadeSec >= 0.5 && Date.now() - this.lastSelfCrossfadeAtMs > 2000) {
+        const rep = this.getRepeatMode();
+        const isLoopingSameTrack =
+          rep === 2 || (rep === 1 && (Spicetify.Queue?.nextTracks?.length ?? 0) <= 1);
+        if (
+          isLoopingSameTrack &&
+          wasAudioPlaying &&
+          repeatFadeSec >= 0.5 &&
+          Date.now() - this.lastSelfCrossfadeAtMs > 2000
+        ) {
           this.prevSameUriProgressSec = null;
           this.performSelfCrossfade(repeatFadeSec, spotifySec);
           return;
@@ -1478,7 +1594,12 @@ export class UncensorPlayer {
       this.stopReplacement();
     }
 
-    if (!this.didMuteSpotify) {
+    if (
+      !this.didMuteSpotify &&
+      !this.isFadingSpotifyVolume &&
+      Date.now() - this.lastRestoredAtMs > 600 &&
+      Date.now() - this.lastSpotifyVolSetAtMs > 600
+    ) {
       const vol = Spicetify.Player.getVolume();
       if (vol > 0.001) {
         this.savedVolume = vol;
@@ -1489,6 +1610,8 @@ export class UncensorPlayer {
 
     const reqGen = this.generation;
     if (!track) {
+      this.stopCrossfade(true);
+      this.restoreSpotifyVolume();
       this.emitStatus();
       return;
     }
@@ -1577,6 +1700,7 @@ export class UncensorPlayer {
       this.matchedSource = pre.isLocal ? "local" : "cache";
       this.matchedIsOverride = pre.isOverride ?? false;
       this.matchedCached = true;
+      this.currentCacheVersion = pre.cacheVersion ?? null;
       this.engine.setTrackLufs(pre.lufs ?? -7.5);
       if (pre.lufs === null) {
         void fetchLoudness(track.artist, track.title, pre.isLocal, controller.signal).then(
@@ -1704,7 +1828,7 @@ export class UncensorPlayer {
 
     const postCheckStartSec = this.getSafeInitialStartSec(isNaturalTransition, track, prevUri);
 
-    if (status.local_file_exists) {
+    if (status.local_file_exists && !status.has_override) {
       if (this.outgoingAudio && fadeSec > 0) {
         this.engine.setFadeMultiplier(0, true);
         this.startLocalReplacement(track, reqGen, true, postCheckStartSec);
@@ -1845,9 +1969,6 @@ export class UncensorPlayer {
       if (this.preloaded) {
         this.disposePreloaded();
       }
-      if (this.preloadAbort) {
-        this.preloadAbort.abort();
-      }
       const selfAbort = new AbortController();
       this.preloadAbort = selfAbort;
       const selfSignal = selfAbort.signal;
@@ -1872,6 +1993,7 @@ export class UncensorPlayer {
         matchedTitle: this.matchedTitle ?? selfTrack.title,
         matchedUrl: this.matchedUrl,
         isOverride: this.matchedIsOverride,
+        cacheVersion: this.currentCacheVersion,
         ready: false,
       };
       const markReady = () => {
@@ -1888,7 +2010,13 @@ export class UncensorPlayer {
       this.preloaded = entry;
       a.src = isLocal
         ? getStreamUrl(selfTrack.artist, selfTrack.title)
-        : getCachedAudioUrl(selfTrack.artist, selfTrack.title);
+        : getCachedAudioUrl(
+            selfTrack.artist,
+            selfTrack.title,
+            undefined,
+            this.currentCacheVersion,
+            selfTrack.durationMs
+          );
       if (a.readyState >= 1) {
         entry.ready = true;
       }
@@ -1912,6 +2040,10 @@ export class UncensorPlayer {
     if (queueItems.length === 0) return;
     const first = queueItems[0];
 
+    if (this.preloadAbort) {
+      this.preloadAbort.abort();
+      this.preloadAbort = null;
+    }
     const abort = new AbortController();
     this.preloadAbort = abort;
     const signal = abort.signal;
@@ -1928,7 +2060,7 @@ export class UncensorPlayer {
     for (const q of queueItems.slice(1, 4)) {
       const st = statusByUri.get(q.uri);
       if (st?.is_censored && !st.local_file_exists && !this.prefetchedUris.has(q.uri)) {
-        this.prefetchedUris.add(q.uri);
+        this.rememberPrefetchedUri(q.uri);
         void resolveStream(q.artist, q.title, q.durationMs, signal).catch(() => {});
       }
     }
@@ -1941,7 +2073,7 @@ export class UncensorPlayer {
     const firstStatus = statusByUri.get(first.uri);
     if (!firstStatus || !firstStatus.is_censored) return;
 
-    const isLocal = firstStatus.local_file_exists;
+    const isLocal = firstStatus.local_file_exists && !firstStatus.has_override;
     let resolved: ResolveResponse | null = null;
 
     if (!isLocal) {
@@ -1970,6 +2102,9 @@ export class UncensorPlayer {
           if (signal.aborted) return;
           if (st?.cached) {
             resolved.cached = true;
+            if (st.cache_version) {
+              resolved.cache_version = st.cache_version;
+            }
             break;
           }
         }
@@ -1978,7 +2113,7 @@ export class UncensorPlayer {
     }
 
     if (signal.aborted) return;
-    this.prefetchedUris.add(first.uri);
+    this.rememberPrefetchedUri(first.uri);
 
     const a = new Audio();
     a.preload = "auto";
@@ -2000,6 +2135,7 @@ export class UncensorPlayer {
       matchedTitle: resolved?.title ?? first.title,
       matchedUrl: resolved?.url ?? null,
       isOverride: resolved?.is_override ?? false,
+      cacheVersion: resolved?.cache_version ?? null,
       ready: false,
     };
 
@@ -2018,7 +2154,13 @@ export class UncensorPlayer {
     this.preloaded = entry;
     a.src = isLocal
       ? getStreamUrl(first.artist, first.title)
-      : getCachedAudioUrl(first.artist, first.title);
+      : getCachedAudioUrl(
+          first.artist,
+          first.title,
+          undefined,
+          resolved?.cache_version ?? null,
+          first.durationMs
+        );
     if (a.readyState >= 1) {
       entry.ready = true;
     }
@@ -2135,13 +2277,16 @@ export class UncensorPlayer {
       sc_artist: overrideData.sc_artist ?? null,
     });
     if (this.preloaded && isSameTrack(this.preloaded.track, track)) {
+      this.prefetchedUris.delete(this.preloaded.uri);
       this.disposePreloaded();
     }
+    this.prefetchedUris.delete(track.uri);
     this.notifyListsChanged();
     Spicetify.showNotification(`Версия сохранена: ${track.artist} — ${track.title}`);
 
     const current = extractCurrentTrack();
     if (current && isSameTrack(current, track) && this.enabled) {
+      this.prefetchedUris.delete(current.uri);
       this.bypassedUri = null;
       this.stopReplacement();
       const reqGen = this.generation;
@@ -2159,12 +2304,15 @@ export class UncensorPlayer {
   async clearTrackOverride(track: TrackInfo): Promise<void> {
     await removeTrackOverride(track.artist, track.title);
     if (this.preloaded && isSameTrack(this.preloaded.track, track)) {
+      this.prefetchedUris.delete(this.preloaded.uri);
       this.disposePreloaded();
     }
+    this.prefetchedUris.delete(track.uri);
     this.notifyListsChanged();
     Spicetify.showNotification(`Сброшено к автопоиску: ${track.artist} — ${track.title}`);
     const current = extractCurrentTrack();
     if (current && isSameTrack(current, track) && this.enabled) {
+      this.prefetchedUris.delete(current.uri);
       await this.onSongChange();
     }
   }
@@ -2212,11 +2360,11 @@ export class UncensorPlayer {
       return;
     }
 
-    if (
-      signal?.aborted ||
-      reqGen !== this.generation ||
-      extractCurrentTrack()?.uri !== track.uri
-    ) {
+    if (signal?.aborted || reqGen !== this.generation) {
+      return;
+    }
+    if (extractCurrentTrack()?.uri !== track.uri) {
+      this.stopReplacement();
       return;
     }
 
@@ -2266,6 +2414,14 @@ export class UncensorPlayer {
     this.matchedSource = resolved.source ?? "soundcloud";
     this.matchedIsOverride = Boolean(resolved.is_override);
     this.matchedCached = Boolean(resolved.cached);
+    this.currentCacheVersion = resolved.cache_version ?? null;
+    if (resolved.snipped) {
+      Spicetify.showNotification(
+        "Внимание: выбранный трек на SoundCloud доступен только как 30-сек превью (Go+)",
+        false,
+        6000
+      );
+    }
     this.engine.setTrackLufs(this.currentTrackLufs ?? -7.5);
     this.emitStatus();
     if (resolved.loudness_lufs == null) {
@@ -2310,6 +2466,7 @@ export class UncensorPlayer {
         } catch {
           // ignore
         }
+        this.engine.ensureResumed();
         void this.audio.play().catch(() => {});
         return;
       }
@@ -2445,9 +2602,18 @@ export class UncensorPlayer {
           };
 
           try {
-            const resp = await fetch(getCachedAudioUrl(track.artist, track.title), {
-              signal: abort.signal,
-            });
+            const resp = await fetch(
+              getCachedAudioUrl(
+                track.artist,
+                track.title,
+                undefined,
+                this.currentCacheVersion,
+                track.durationMs
+              ),
+              {
+                signal: abort.signal,
+              }
+            );
             if (!resp.ok || !resp.body) {
               throw new Error(`HTTP ${resp.status}`);
             }
@@ -2543,7 +2709,13 @@ export class UncensorPlayer {
     if (!allowOffset) {
       this.streamOffsetSec = 0;
       this.isSeekableAudio = true;
-      this.audio.src = getCachedAudioUrl(track.artist, track.title);
+      this.audio.src = getCachedAudioUrl(
+        track.artist,
+        track.title,
+        undefined,
+        this.currentCacheVersion,
+        track.durationMs
+      );
 
       let completed = false;
       const onReady = () => {
@@ -2582,7 +2754,13 @@ export class UncensorPlayer {
 
     this.streamOffsetSec = startSec > 0.25 ? startSec : 0;
     this.isSeekableAudio = false;
-    this.audio.src = getCachedAudioUrl(track.artist, track.title, startSec);
+    this.audio.src = getCachedAudioUrl(
+      track.artist,
+      track.title,
+      startSec,
+      this.currentCacheVersion,
+      track.durationMs
+    );
 
     let completed = false;
     const onReady = () => {
@@ -2674,7 +2852,12 @@ export class UncensorPlayer {
     this.audio.onloadedmetadata = null;
     this.audio.pause();
     this.engine.setTrackLufs(this.currentTrackLufs ?? -7.5);
-    this.audio.src = getLiveStreamUrl(track.artist, track.title, this.streamOffsetSec);
+    this.audio.src = getLiveStreamUrl(
+      track.artist,
+      track.title,
+      this.streamOffsetSec,
+      track.durationMs
+    );
 
     this.audio.oncanplay = () => {
       this.audio.oncanplay = null;
@@ -2701,6 +2884,7 @@ export class UncensorPlayer {
         } catch {
           // ignore
         }
+        this.engine.ensureResumed();
         void this.audio.play().catch(() => {});
         return;
       }
@@ -2771,6 +2955,20 @@ export class UncensorPlayer {
       this.muteSpotify();
     }
     this.applyAudioVolume();
+    this.audio.onerror = () => {
+      this.audio.onerror = null;
+      if (gen !== this.generation || !this.isReplacing) return;
+      if (!this.backendOnline) {
+        this.stopReplacement();
+        Spicetify.showNotification(`Не удалось открыть локальный файл: ${track.artist} — ${track.title}`, true);
+        return;
+      }
+      const rawSec = Spicetify.Player.getProgress() / 1000;
+      const curSec = Number.isFinite(rawSec) && rawSec > 0 ? rawSec : 0;
+      const fallbackAbort = new AbortController();
+      this.activeAbort = fallbackAbort;
+      void this.startLiveReplacement(track, gen, fallbackAbort.signal, curSec);
+    };
     this.audio.src = getStreamUrl(track.artist, track.title);
 
     const targetSec =
@@ -2812,12 +3010,17 @@ export class UncensorPlayer {
       if (!this.isReplacing) return;
 
       const currentVol = Spicetify.Player.getVolume();
-      if (this.didMuteSpotify && !this.isFadingSpotifyVolume && currentVol > 0.001) {
+      if (
+        this.didMuteSpotify &&
+        !this.isFadingSpotifyVolume &&
+        Date.now() - this.lastSpotifyVolSetAtMs > 250 &&
+        currentVol > 0.001
+      ) {
         this.savedVolume = currentVol;
         this.userMuted = false;
         this.persistSavedVolume(currentVol);
         this.applyAudioVolume();
-        Spicetify.Player.setVolume(0);
+        this.setSpotifyVolumeRaw(0);
       }
 
       this.syncVolumeBarUi();
@@ -2908,6 +3111,7 @@ export class UncensorPlayer {
         return;
       }
       if (this.audio.paused) {
+        this.engine.ensureResumed();
         void this.audio.play().catch(() => {});
       }
     } else if (!this.audio.paused) {

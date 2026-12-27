@@ -1,4 +1,5 @@
 use crate::matcher::{exact_track_matches, has_uncensored_tag, uncensored_reupload_matches};
+use crate::overrides::normalize_soundcloud_url;
 use crate::proxy::{ProxyManager, CHROME_UA};
 use crate::streamer::ResolvedStream;
 use bytes::Bytes;
@@ -237,12 +238,14 @@ impl SoundCloudClient {
     }
 
     pub async fn resolve_by_url(&self, permalink_url: &str) -> Result<ResolvedStream, String> {
+        let normalized_input = normalize_soundcloud_url(permalink_url)
+            .unwrap_or_else(|| permalink_url.trim().to_string());
         let mut session = self.ensure_session(false).await?;
-        let track = match self.query_resolve_url(permalink_url, &session).await {
+        let track = match self.query_resolve_url(&normalized_input, &session).await {
             Ok(t) => t,
             Err(SearchErr::Auth) => {
                 session = self.ensure_session(true).await?;
-                self.query_resolve_url(permalink_url, &session)
+                self.query_resolve_url(&normalized_input, &session)
                     .await
                     .map_err(|e| e.into_string())?
             }
@@ -254,11 +257,17 @@ impl SoundCloudClient {
         }
 
         let fallback = track.title.clone().unwrap_or_else(|| "track".to_string());
-        self.resolve_track_stream(&track, &fallback, "soundcloud-override", &mut session)
+        let mut stream = self
+            .resolve_track_stream(&track, &fallback, "soundcloud-override", &mut session)
             .await
             .ok_or_else(|| {
                 "selected SoundCloud track has only DRM-encrypted or unavailable streams".to_string()
-            })
+            })?;
+        stream.requested_url = Some(normalized_input.clone());
+        if stream.permalink_url.is_none() {
+            stream.permalink_url = Some(normalized_input);
+        }
+        Ok(stream)
     }
 
     async fn query_secondary_searches(
@@ -383,7 +392,13 @@ impl SoundCloudClient {
                     } else {
                         track_title.to_string()
                     },
-                    permalink_url: track.permalink_url.clone(),
+                    permalink_url: track
+                        .permalink_url
+                        .as_deref()
+                        .and_then(normalize_soundcloud_url)
+                        .or_else(|| track.permalink_url.clone()),
+                    requested_url: None,
+                    snipped: tc.snipped,
                     source: source.to_string(),
                     resolved_at: Instant::now(),
                 });
@@ -697,6 +712,7 @@ pub struct ScCandidateDto {
     pub artwork_url: Option<String>,
     pub is_exact: bool,
     pub has_uncensored_tag: bool,
+    pub snipped: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -898,6 +914,11 @@ fn collect_ranked_dtos(
             return;
         }
         let cand_title = t.title.clone().unwrap_or_default();
+        let snipped = !t
+            .media
+            .transcodings
+            .iter()
+            .any(|tc| is_playable_transcoding(tc) && !tc.snipped);
         out.push(ScCandidateDto {
             id: t.id.unwrap_or(0),
             has_uncensored_tag: has_uncensored_tag(&cand_title),
@@ -914,6 +935,7 @@ fn collect_ranked_dtos(
             likes_count: t.likes_count.unwrap_or(0),
             artwork_url: t.artwork_url.clone(),
             is_exact,
+            snipped,
         });
     };
 

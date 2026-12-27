@@ -95,6 +95,8 @@ export interface ResolveResponse {
   is_hls?: boolean;
   cached?: boolean;
   is_override?: boolean;
+  snipped?: boolean;
+  cache_version?: string | null;
   duration_sec?: number | null;
   loudness_lufs?: number | null;
 }
@@ -104,6 +106,7 @@ export interface AudioCacheStatus {
   active: boolean;
   buffered_bytes: number;
   duration_sec?: number | null;
+  cache_version?: string | null;
 }
 
 export interface ScCandidate {
@@ -118,6 +121,7 @@ export interface ScCandidate {
   artwork_url?: string | null;
   is_exact: boolean;
   has_uncensored_tag: boolean;
+  snipped?: boolean;
 }
 
 export interface TrackPair {
@@ -278,19 +282,39 @@ export function getCandidatePreviewUrl(soundcloudUrl: string): string {
   return `${getBackendBaseUrl()}/candidates/preview?${params.toString()}`;
 }
 
-export function getLiveStreamUrl(artist: string, title: string, startSec: number): string {
+export function getLiveStreamUrl(
+  artist: string,
+  title: string,
+  startSec: number,
+  durationMs?: number
+): string {
   const params = new URLSearchParams({
     artist,
     title,
     t: Math.max(0, startSec).toFixed(2),
   });
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
+    params.set("duration_ms", String(Math.round(durationMs)));
+  }
   return `${getBackendBaseUrl()}/live?${params.toString()}`;
 }
 
-export function getCachedAudioUrl(artist: string, title: string, startSec?: number): string {
+export function getCachedAudioUrl(
+  artist: string,
+  title: string,
+  startSec?: number,
+  cacheVersion?: string | null,
+  durationMs?: number
+): string {
   const params = new URLSearchParams({ artist, title });
   if (startSec !== undefined && Number.isFinite(startSec) && startSec > 0.25) {
     params.set("t", startSec.toFixed(2));
+  }
+  if (cacheVersion && cacheVersion.trim().length > 0) {
+    params.set("v", cacheVersion.trim());
+  }
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) {
+    params.set("duration_ms", String(Math.round(durationMs)));
   }
   return `${getBackendBaseUrl()}/audio?${params.toString()}`;
 }

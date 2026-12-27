@@ -90,6 +90,7 @@ pub struct DownloadRequest {
     pub title: String,
     pub album: Option<String>,
     pub cover_url: Option<String>,
+    pub override_url: Option<String>,
 }
 
 pub struct Downloader {
@@ -136,30 +137,53 @@ impl Downloader {
         let mut downloaded = false;
         let mut tried_urls = HashSet::new();
         let proxy_url = self.proxy.effective_url().await;
-        let primary_query = format!("scsearch20:{} - {}", req.artist.trim(), req.title.trim());
-
-        let mut last_err = match search_soundcloud_candidates(
-            &self.config.yt_dlp_path,
-            &primary_query,
-            proxy_url.as_deref(),
-        )
-        .await
-        {
-            Ok(candidates) => {
-                self.try_download_candidates(
-                    &candidates,
-                    &req,
-                    &temp_template,
-                    &temp_audio,
-                    proxy_url.as_deref(),
-                    &mut tried_urls,
-                    &mut downloaded,
-                )
-                .await
+        let mut last_err = if let Some(ref ov_url) = req.override_url {
+            info!(
+                "downloading manual SoundCloud override for '{} - {}': {}",
+                req.artist.trim(),
+                req.title.trim(),
+                ov_url
+            );
+            match self.run_yt_dlp(ov_url, &temp_template, proxy_url.as_deref()).await {
+                Ok(()) if temp_audio.is_file() => {
+                    downloaded = true;
+                    None
+                }
+                Ok(()) => {
+                    let _ = tokio::fs::remove_file(&temp_audio).await;
+                    return Err("yt-dlp finished without creating output audio file for override URL".to_string());
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&temp_audio).await;
+                    return Err(format!("override download failed: {err}"));
+                }
             }
-            Err(err) => {
-                warn!("SoundCloud search failed ({err})");
-                Some(err)
+        } else {
+            let primary_query = format!("scsearch20:{} - {}", req.artist.trim(), req.title.trim());
+
+            match search_soundcloud_candidates(
+                &self.config.yt_dlp_path,
+                &primary_query,
+                proxy_url.as_deref(),
+            )
+            .await
+            {
+                Ok(candidates) => {
+                    self.try_download_candidates(
+                        &candidates,
+                        &req,
+                        &temp_template,
+                        &temp_audio,
+                        proxy_url.as_deref(),
+                        &mut tried_urls,
+                        &mut downloaded,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    warn!("SoundCloud search failed ({err})");
+                    Some(err)
+                }
             }
         };
 
@@ -342,6 +366,9 @@ impl Downloader {
 
     async fn track_lock(&self, key: &str) -> Arc<Mutex<()>> {
         let mut map = self.locks.lock().await;
+        if map.len() > 128 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
