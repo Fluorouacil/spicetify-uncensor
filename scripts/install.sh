@@ -56,6 +56,226 @@ else
   SERVICE_FILE="$SERVICE_DIR/spicetify-uncensor.service"
 fi
 TARGET_BIN="$INSTALL_DIR/spicetify-uncensor"
+FFMPEG_LOCAL="$INSTALL_DIR/ffmpeg"
+LEGACY_YTDLP="$INSTALL_DIR/yt-dlp"
+
+# Make common toolchain locations visible.
+for d in "$HOME/.spicetify" "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+  if [ -d "$d" ]; then
+    case ":$PATH:" in
+      *":$d:"*) ;;
+      *) PATH="$d:$PATH" ;;
+    esac
+  fi
+done
+export PATH
+
+find_spicetify() {
+  if command -v spicetify >/dev/null 2>&1; then
+    command -v spicetify
+    return 0
+  fi
+  for candidate in "$HOME/.spicetify/spicetify" "$HOME/.local/bin/spicetify"; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_as_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    echo "Warning: root/sudo not available to run: $*" >&2
+    return 1
+  fi
+}
+
+install_sys_pkg() {
+  if [ "$#" -eq 0 ]; then
+    return 1
+  fi
+  if command -v brew >/dev/null 2>&1; then
+    brew install "$@"
+  elif command -v apt-get >/dev/null 2>&1; then
+    run_as_root apt-get update && run_as_root apt-get install -y "$@"
+  elif command -v dnf >/dev/null 2>&1; then
+    run_as_root dnf install -y "$@"
+  elif command -v pacman >/dev/null 2>&1; then
+    run_as_root pacman -Sy --noconfirm "$@"
+  elif command -v zypper >/dev/null 2>&1; then
+    run_as_root zypper --non-interactive install "$@"
+  elif command -v apk >/dev/null 2>&1; then
+    run_as_root apk add --no-cache "$@"
+  else
+    return 1
+  fi
+}
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" --tries=2 --timeout=30 "$url"
+  else
+    return 1
+  fi
+}
+
+test_ffmpeg_working() {
+  local bin="$1"
+  [ -n "$bin" ] && [ -x "$bin" ] && "$bin" -version >/dev/null 2>&1
+}
+
+find_working_ffmpeg() {
+  if [ -e "$FFMPEG_LOCAL" ]; then
+    if test_ffmpeg_working "$FFMPEG_LOCAL"; then
+      echo "$FFMPEG_LOCAL"
+      return 0
+    fi
+    echo "Warning: removing broken portable ffmpeg at '$FFMPEG_LOCAL'..." >&2
+    rm -f "$FFMPEG_LOCAL"
+  fi
+
+  if command -v ffmpeg >/dev/null 2>&1; then
+    local sys_ff
+    sys_ff="$(command -v ffmpeg)"
+    if test_ffmpeg_working "$sys_ff"; then
+      echo "$sys_ff"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+ensure_ffmpeg() {
+  local existing
+  if existing="$(find_working_ffmpeg)"; then
+    echo "Dependency OK: ffmpeg ($existing)"
+    return 0
+  fi
+
+  echo "ffmpeg not found. Installing ffmpeg..."
+  local can_download=0
+  if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+    can_download=1
+  fi
+
+  local tmp_dir=""
+  if [ "$can_download" -eq 1 ]; then
+    if [ "$OS" = "Darwin" ]; then
+      if command -v unzip >/dev/null 2>&1; then
+        tmp_dir="$(mktemp -d)"
+        if download_file "https://evermeet.cx/ffmpeg/getrelease/zip" "$tmp_dir/ffmpeg.zip" \
+          && unzip -qo "$tmp_dir/ffmpeg.zip" -d "$tmp_dir" \
+          && [ -f "$tmp_dir/ffmpeg" ]; then
+          cp "$tmp_dir/ffmpeg" "${FFMPEG_LOCAL}.tmp"
+          chmod +x "${FFMPEG_LOCAL}.tmp"
+          if test_ffmpeg_working "${FFMPEG_LOCAL}.tmp"; then
+            mv -f "${FFMPEG_LOCAL}.tmp" "$FFMPEG_LOCAL"
+            rm -rf "$tmp_dir"
+            echo "Portable ffmpeg installed: $FFMPEG_LOCAL"
+            return 0
+          fi
+          rm -f "${FFMPEG_LOCAL}.tmp"
+        fi
+        rm -rf "$tmp_dir"
+      fi
+    else
+      if command -v tar >/dev/null 2>&1 && (command -v xz >/dev/null 2>&1 || command -v unxz >/dev/null 2>&1); then
+        local ff_url
+        if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+          ff_url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
+        else
+          ff_url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+        fi
+        tmp_dir="$(mktemp -d)"
+        if download_file "$ff_url" "$tmp_dir/ffmpeg.tar.xz" \
+          && tar -xJf "$tmp_dir/ffmpeg.tar.xz" -C "$tmp_dir"; then
+          local ff_bin
+          ff_bin="$(find "$tmp_dir" -type f -name ffmpeg | head -n 1 || true)"
+          if [ -n "$ff_bin" ]; then
+            cp "$ff_bin" "${FFMPEG_LOCAL}.tmp"
+            chmod +x "${FFMPEG_LOCAL}.tmp"
+            if test_ffmpeg_working "${FFMPEG_LOCAL}.tmp"; then
+              mv -f "${FFMPEG_LOCAL}.tmp" "$FFMPEG_LOCAL"
+              rm -rf "$tmp_dir"
+              echo "Portable ffmpeg installed: $FFMPEG_LOCAL"
+              return 0
+            fi
+            rm -f "${FFMPEG_LOCAL}.tmp"
+          fi
+        fi
+        rm -rf "$tmp_dir"
+      fi
+    fi
+  fi
+
+  echo "Portable ffmpeg download unavailable or failed; trying system package manager..."
+  if install_sys_pkg ffmpeg; then
+    if existing="$(find_working_ffmpeg)"; then
+      echo "ffmpeg installed via package manager: $existing"
+      return 0
+    fi
+  fi
+
+  echo "ERROR: Failed to install working ffmpeg. Please install ffmpeg manually and rerun $0." >&2
+  exit 1
+}
+
+ensure_rust() {
+  if command -v cargo >/dev/null 2>&1; then
+    echo "Dependency OK: Rust (cargo)"
+    return 0
+  fi
+
+  echo "Rust (cargo) not found and no prebuilt backend found. Installing rustup..."
+  if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
+    install_sys_pkg gcc || true
+  fi
+
+  local tmp_script
+  tmp_script="$(mktemp)"
+  if download_file "https://sh.rustup.rs" "$tmp_script"; then
+    sh "$tmp_script" -y
+  fi
+  rm -f "$tmp_script"
+
+  if [ -d "$HOME/.cargo/bin" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "ERROR: Failed to install Rust (cargo). Install it from https://rustup.rs/ and rerun $0." >&2
+    exit 1
+  fi
+  echo "Rust (cargo) installed successfully."
+}
+
+ensure_node() {
+  if command -v npm >/dev/null 2>&1; then
+    echo "Dependency OK: Node.js (npm)"
+    return 0
+  fi
+
+  echo "Node.js (npm) not found and no prebuilt extension found. Installing Node.js..."
+  if [ "$OS" = "Darwin" ]; then
+    install_sys_pkg node || true
+  else
+    install_sys_pkg nodejs npm || install_sys_pkg nodejs || true
+  fi
+
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "ERROR: Failed to install Node.js (npm). Install Node.js LTS and rerun $0." >&2
+    exit 1
+  fi
+  echo "Node.js (npm) installed successfully."
+}
 
 enable_autostart() {
   if [ "$OS" = "Darwin" ]; then
@@ -168,16 +388,22 @@ if [ "$ACTION" = "uninstall" ]; then
     command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
   fi
   pkill -f "$TARGET_BIN" >/dev/null 2>&1 || true
-  if command -v spicetify >/dev/null 2>&1; then
-    SPICETIFY_USERDATA="$(spicetify path userdata 2>/dev/null | head -n 1 || true)"
+  if SPICETIFY_BIN="$(find_spicetify)"; then
+    SPICETIFY_USERDATA="$("$SPICETIFY_BIN" path userdata 2>/dev/null | head -n 1 || true)"
     [ -z "$SPICETIFY_USERDATA" ] && SPICETIFY_USERDATA="$HOME/.config/spicetify"
     rm -f "$SPICETIFY_USERDATA/Extensions/uncensor.js"
-    spicetify config extensions uncensor.js- >/dev/null 2>&1 || true
-    spicetify apply >/dev/null 2>&1 || true
+    "$SPICETIFY_BIN" config extensions uncensor.js- >/dev/null 2>&1 || true
+    "$SPICETIFY_BIN" apply >/dev/null 2>&1 || true
   fi
   rm -rf "$INSTALL_DIR"
   echo "Spicetify Uncensor uninstalled. Music in '$MUSIC_DIR' was kept."
   exit 0
+fi
+
+# Spicetify is mandatory and must be installed by the user beforehand.
+if ! SPICETIFY_BIN="$(find_spicetify)"; then
+  echo "ERROR: Spicetify is not installed. Please install Spotify and Spicetify before running this installer: https://spicetify.app/docs/getting-started" >&2
+  exit 1
 fi
 
 IS_UPDATE=0
@@ -189,63 +415,52 @@ else
   echo "Installing Spicetify Uncensor to '$INSTALL_DIR'..."
 fi
 
+EXT_BUILT="$EXTENSION_DIR/dist/uncensor.js"
+EXT_PREBUILT="$DIST_DIR/uncensor.js"
+NEED_BACKEND_BUILD=0
+NEED_EXT_BUILD=0
+if [ ! -f "$DIST_DIR/spicetify-uncensor" ] && [ -f "$BACKEND_DIR/Cargo.toml" ]; then
+  NEED_BACKEND_BUILD=1
+fi
+if [ ! -f "$EXT_PREBUILT" ] && [ ! -f "$EXT_BUILT" ] && [ -f "$EXTENSION_DIR/package.json" ]; then
+  NEED_EXT_BUILD=1
+fi
+
+echo "Checking dependencies..."
+echo "  spicetify : OK ($SPICETIFY_BIN)"
+if FF_STATUS="$(find_working_ffmpeg)"; then
+  echo "  ffmpeg    : OK ($FF_STATUS)"
+else
+  echo "  ffmpeg    : missing (will install)"
+fi
+if [ "$NEED_BACKEND_BUILD" -eq 1 ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "  cargo     : OK"
+  else
+    echo "  cargo     : missing (will install)"
+  fi
+fi
+if [ "$NEED_EXT_BUILD" -eq 1 ]; then
+  if command -v npm >/dev/null 2>&1; then
+    echo "  npm       : OK"
+  else
+    echo "  npm       : missing (will install)"
+  fi
+fi
+
 mkdir -p "$INSTALL_DIR" "$MUSIC_DIR"
 
-if ! command -v spicetify >/dev/null 2>&1; then
-  echo "spicetify not found in PATH. Install Spicetify first: https://spicetify.app/docs/getting-started" >&2
-  exit 1
+if [ -f "$LEGACY_YTDLP" ]; then
+  echo "Removing legacy portable yt-dlp..."
+  rm -f "$LEGACY_YTDLP"
 fi
 
-download_file() {
-  local url="$1"
-  local dest="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dest"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
-  else
-    echo "Neither curl nor wget is installed" >&2
-    exit 1
-  fi
-}
-
-if ! command -v yt-dlp >/dev/null 2>&1 && [ ! -x "$INSTALL_DIR/yt-dlp" ]; then
-  echo "Downloading portable yt-dlp..."
-  if [ "$OS" = "Darwin" ]; then
-    download_file "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" "$INSTALL_DIR/yt-dlp"
-  elif [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
-    download_file "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64" "$INSTALL_DIR/yt-dlp"
-  else
-    download_file "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" "$INSTALL_DIR/yt-dlp"
-  fi
-  chmod +x "$INSTALL_DIR/yt-dlp"
+ensure_ffmpeg
+if [ "$NEED_BACKEND_BUILD" -eq 1 ]; then
+  ensure_rust
 fi
-
-if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x "$INSTALL_DIR/ffmpeg" ]; then
-  echo "Downloading portable ffmpeg..."
-  TMP_DIR="$(mktemp -d)"
-  if [ "$OS" = "Darwin" ]; then
-    if command -v brew >/dev/null 2>&1; then
-      brew install ffmpeg
-    else
-      download_file "https://evermeet.cx/ffmpeg/getrelease/zip" "$TMP_DIR/ffmpeg.zip"
-      unzip -qo "$TMP_DIR/ffmpeg.zip" -d "$TMP_DIR"
-      mv "$TMP_DIR/ffmpeg" "$INSTALL_DIR/ffmpeg"
-      chmod +x "$INSTALL_DIR/ffmpeg"
-    fi
-  else
-    if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
-      FF_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
-    else
-      FF_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
-    fi
-    download_file "$FF_URL" "$TMP_DIR/ffmpeg.tar.xz"
-    tar -xJf "$TMP_DIR/ffmpeg.tar.xz" -C "$TMP_DIR"
-    FF_BIN="$(find "$TMP_DIR" -type f -name ffmpeg | head -n 1)"
-    cp "$FF_BIN" "$INSTALL_DIR/ffmpeg"
-    chmod +x "$INSTALL_DIR/ffmpeg"
-  fi
-  rm -rf "$TMP_DIR"
+if [ "$NEED_EXT_BUILD" -eq 1 ]; then
+  ensure_node
 fi
 
 stop_backend
@@ -269,9 +484,6 @@ if [ "$OS" = "Linux" ] && [ -f "$ASSETS_DIR/icon.png" ]; then
   cp "$ASSETS_DIR/icon.png" "$ICON_DIR/spicetify-uncensor.png"
 fi
 
-EXT_BUILT="$EXTENSION_DIR/dist/uncensor.js"
-EXT_PREBUILT="$DIST_DIR/uncensor.js"
-
 if command -v npm >/dev/null 2>&1 && [ -f "$EXTENSION_DIR/package.json" ]; then
   echo "Building Spicetify extension..."
   (
@@ -289,7 +501,7 @@ else
   exit 1
 fi
 
-SPICETIFY_USERDATA="$(spicetify path userdata 2>/dev/null | head -n 1 || true)"
+SPICETIFY_USERDATA="$("$SPICETIFY_BIN" path userdata 2>/dev/null | head -n 1 || true)"
 if [ -z "$SPICETIFY_USERDATA" ]; then
   SPICETIFY_USERDATA="$HOME/.config/spicetify"
 fi
@@ -297,8 +509,8 @@ SPICETIFY_EXT_DIR="$SPICETIFY_USERDATA/Extensions"
 mkdir -p "$SPICETIFY_EXT_DIR"
 cp "$EXT_SRC" "$SPICETIFY_EXT_DIR/uncensor.js"
 
-spicetify config extensions uncensor.js
-spicetify apply
+"$SPICETIFY_BIN" config extensions uncensor.js
+"$SPICETIFY_BIN" apply
 
 if [ "$AUTOSTART_MODE" = "ask" ]; then
   if [ "$IS_UPDATE" -eq 1 ]; then

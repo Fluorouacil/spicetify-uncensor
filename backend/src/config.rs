@@ -9,7 +9,6 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub output_dir: PathBuf,
-    pub yt_dlp_path: String,
     pub ffmpeg_path: String,
     pub audio_format: String,
     pub data_url: String,
@@ -33,7 +32,6 @@ struct FileConfig {
     host: Option<String>,
     port: Option<u16>,
     output_dir: Option<PathBuf>,
-    yt_dlp_path: Option<String>,
     ffmpeg_path: Option<String>,
     audio_format: Option<String>,
     data_url: Option<String>,
@@ -66,10 +64,6 @@ impl Config {
             .map(PathBuf::from)
             .or(file_cfg.output_dir)
             .unwrap_or_else(default_output_dir);
-
-        let yt_dlp_path = env_non_empty("UNCENSOR_YTDLP_PATH")
-            .or(file_cfg.yt_dlp_path)
-            .unwrap_or_else(|| resolve_binary("yt-dlp"));
 
         let ffmpeg_path = env_non_empty("UNCENSOR_FFMPEG_PATH")
             .or(file_cfg.ffmpeg_path)
@@ -145,7 +139,6 @@ impl Config {
             host,
             port,
             output_dir,
-            yt_dlp_path,
             ffmpeg_path,
             audio_format,
             data_url,

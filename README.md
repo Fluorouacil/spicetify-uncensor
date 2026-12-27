@@ -89,7 +89,7 @@ flowchart LR
 
 1. Скачайте **`SpicetifyUncensor-Setup-windows-x64.exe`** со страницы [Releases](https://github.com/Fluorouacil/spicetify-uncensor/releases/latest).
 2. Запустите установщик — на шаге задач выберите, нужен ли автозапуск (**«Запускать бэкенд автоматически при входе в Windows»**).
-3. Мастер установит бэкенд с иконкой, при отсутствии скачает портативные `ffmpeg` / `yt-dlp`, подключит расширение в Spicetify и запустит сервер.
+3. Мастер проверит наличие **Spicetify** (если не установлен — покажет ошибку), установит бэкенд с иконкой, при отсутствии сам скачает и настроит `ffmpeg` и Visual C++ Runtime, подключит расширение в Spicetify и запустит сервер.
 4. Перезапустите Spotify.
 
 > Повторный запуск установщика (`.exe`, `install.ps1` или `install.sh`) автоматически определяет уже установленную копию и **обновляет её на месте** — заменяет бинарник бэкенда и расширение Spicetify, сохраняя настройки, списки треков, ручные привязки, режим автозапуска и кэш аудио.
@@ -125,9 +125,8 @@ flowchart LR
 
 ### Предварительные требования (только для сборки из кода)
 
-- Установленный **Spotify** и **[Spicetify](https://spicetify.app/)** (`spicetify` в `PATH`).
-- **Rust (`cargo`)** и **Node.js (`npm`)**.
-- `ffmpeg` и `yt-dlp` — установщик проверит их наличие в системе и при отсутствии **сам скачает портативные версии** рядом с бэкендом (`ffmpeg` нужен для замера LUFS, предпрослушивания и транскодирования AAC-потоков, `yt-dlp` — для опционального `/download`).
+- Установленный **Spotify** и **[Spicetify](https://spicetify.app/)** (установщик проверит его наличие и выдаст ошибку, если Spicetify не установлен).
+- **Rust (`cargo`)**, **Node.js (`npm`)** и **`ffmpeg`** — установщик проверит все зависимости и при отсутствии **сам установит недостающие** (включая портативный `ffmpeg` рядом с бэкендом, который нужен для замера LUFS, предпрослушивания, транскодирования AAC и `/download`).
 
 ### Windows (PowerShell)
 
@@ -175,7 +174,6 @@ chmod +x ./scripts/install.sh && ./scripts/install.sh
 | — | `host` | `127.0.0.1` | Адрес прослушивания HTTP-сервера |
 | `UNCENSOR_PORT` | `port` | `18492` | Порт локального бэкенда |
 | `UNCENSOR_OUTPUT_DIR` | `output_dir` | `~/Music/SpotifyUncensored` | Папка для сохранения треков через `/download` |
-| `UNCENSOR_YTDLP_PATH` | `yt_dlp_path` | `yt-dlp` (или рядом с exe) | Путь к бинарнику `yt-dlp` |
 | `UNCENSOR_FFMPEG_PATH` | `ffmpeg_path` | `ffmpeg` (или рядом с exe) | Путь к бинарнику `ffmpeg` |
 | `UNCENSOR_AUDIO_FORMAT` | `audio_format` | `mp3` | Формат скачивания (`mp3` или `m4a`) |
 | `UNCENSOR_DATA_URL` | `data_url` | URL `FckCensorData/README.md` | Источник таблицы зацензуренных треков |
@@ -243,7 +241,7 @@ SpicetifyUncensor/
 │       ├── track_cache.rs    # RAM (128 MiB) + Disk (512 MiB) LRU-кэш и фоновый MP3-транскод
 │       ├── loudness.rs       # Выборочный/байтовый анализ громкости (ffmpeg ebur128)
 │       ├── streamer.rs       # Кеш резолвов, предпрослушивание и резервный /live поток
-│       ├── downloader.rs     # Скачивание через yt-dlp + прописывание тегов (lofty)
+│       ├── downloader.rs     # Сохранение через Streamer/TrackCache + ffmpeg + теги (lofty)
 │       ├── tray.rs           # Нативный системный трей Windows
 │       └── routes.rs         # HTTP-эндпоинты API
 ├── extension/
@@ -305,7 +303,7 @@ spicetify apply
 - **Как убрать цензуру в Spotify на Windows и Linux?**
   Установите Spotify и [Spicetify](https://spicetify.app/), скачайте готовый установщик `SpicetifyUncensor-Setup-windows-x64.exe` (для Windows) или `spicetify-uncensor-linux-x64.tar.gz` со страницы [Releases](https://github.com/Fluorouacil/spicetify-uncensor/releases/latest) и запустите установку. После перезапуска Spotify треки из базы FckCensorData будут автоматически подменяться оригиналами с SoundCloud.
 - **Работает ли плагин через HTTP или SOCKS5 прокси без VPN на всю систему?**
-  Да. В окне настроек Uncensor прямо внутри Spotify можно указать `http://`, `https://` или `socks5://` прокси и проверить его работу кнопкой теста — настройки применяются к SoundCloud API, обновлению базы, `ffmpeg` и `yt-dlp` на лету без перезапуска бэкенда.
+  Да. В окне настроек Uncensor прямо внутри Spotify можно указать `http://`, `https://` или `socks5://` прокси и проверить его работу кнопкой теста — настройки применяются к SoundCloud API, обновлению базы и `ffmpeg` на лету без перезапуска бэкенда.
 - **Безопасно ли это для аккаунта Spotify?**
   Расширение работает локально через официальный API Spicetify, не модифицирует учётную запись и не передаёт ваши данные третьим лицам — подмена аудиопотока происходит только в локальном клиенте.
 - **Что делать, если нужный трек не заменился или выбрался не тот перезалив?**

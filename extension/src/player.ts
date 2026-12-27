@@ -2325,6 +2325,7 @@ export class UncensorPlayer {
         title: track.title,
         album: track.album,
         cover_url: track.coverUrl,
+        duration_ms: track.durationMs,
       });
       Spicetify.showNotification(`Сохранено: ${res.path}`);
     } catch (err) {

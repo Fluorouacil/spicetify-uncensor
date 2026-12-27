@@ -77,7 +77,6 @@ async fn main() {
     let sc = Arc::new(SoundCloudClient::new(proxy.clone()));
     sc.clone().spawn_warmup();
 
-    let downloader = Arc::new(Downloader::new(config.clone(), proxy.clone()));
     let streamer = Arc::new(Streamer::new(config.clone(), sc.clone(), proxy.clone()));
     let hls = Arc::new(HlsProxy::new(sc.clone()));
     let loudness = Arc::new(LoudnessAnalyzer::new(
@@ -89,6 +88,12 @@ async fn main() {
         sc.clone(),
         hls.clone(),
         loudness.clone(),
+    ));
+    let downloader = Arc::new(Downloader::new(
+        config.clone(),
+        proxy.clone(),
+        streamer.clone(),
+        track_cache.clone(),
     ));
     let custom = Arc::new(CustomTrackList::load(config.custom_list_path.clone()));
     let excluded = Arc::new(ExcludedTrackList::load(config.excluded_list_path.clone()));

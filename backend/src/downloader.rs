@@ -1,88 +1,24 @@
 use crate::config::Config;
-use crate::matcher::{
-    exact_track_matches, has_uncensored_tag, sanitize_filename, uncensored_reupload_matches,
-};
+use crate::loudness::LoudnessAnalyzer;
+use crate::matcher::sanitize_filename;
 use crate::proxy::ProxyManager;
+use crate::streamer::Streamer;
+use crate::track_cache::TrackCache;
+use bytes::Bytes;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag};
-use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct SoundCloudCandidate {
-    url: Option<String>,
-    webpage_url: Option<String>,
-    pub(crate) title: Option<String>,
-    pub(crate) uploader: Option<String>,
-    #[serde(default)]
-    artists: Vec<String>,
-    pub(crate) view_count: Option<u64>,
-    like_count: Option<u64>,
-}
-
-impl SoundCloudCandidate {
-    pub(crate) fn target_url(&self) -> Option<&str> {
-        self.webpage_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.url.as_deref().filter(|s| !s.trim().is_empty()))
-    }
-
-    fn popularity(&self, allow_reupload: bool) -> (bool, u64, u64) {
-        let uncensored_bonus =
-            allow_reupload && has_uncensored_tag(self.title.as_deref().unwrap_or(""));
-        (
-            uncensored_bonus,
-            self.view_count.unwrap_or(0),
-            self.like_count.unwrap_or(0),
-        )
-    }
-}
-
-fn select_soundcloud_candidates<'a>(
-    candidates: &'a [SoundCloudCandidate],
-    artist: &str,
-    title: &str,
-    allow_reupload: bool,
-) -> Vec<&'a SoundCloudCandidate> {
-    let mut list: Vec<&'a SoundCloudCandidate> = candidates
-        .iter()
-        .filter(|c| {
-            if c.target_url().is_none() {
-                return false;
-            }
-            let cand_title = c.title.as_deref().unwrap_or("");
-            if allow_reupload {
-                uncensored_reupload_matches(
-                    artist,
-                    title,
-                    cand_title,
-                    c.uploader.as_deref(),
-                    &c.artists,
-                )
-            } else {
-                exact_track_matches(
-                    artist,
-                    title,
-                    cand_title,
-                    c.uploader.as_deref(),
-                    &c.artists,
-                )
-            }
-        })
-        .collect();
-    list.sort_by_key(|c| std::cmp::Reverse(c.popularity(allow_reupload)));
-    list
-}
+use tracing::info;
 
 #[derive(Debug, Clone)]
 pub struct DownloadRequest {
@@ -91,19 +27,29 @@ pub struct DownloadRequest {
     pub album: Option<String>,
     pub cover_url: Option<String>,
     pub override_url: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 pub struct Downloader {
     config: Arc<Config>,
     proxy: Arc<ProxyManager>,
+    streamer: Arc<Streamer>,
+    track_cache: Arc<TrackCache>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Downloader {
-    pub fn new(config: Arc<Config>, proxy: Arc<ProxyManager>) -> Self {
+    pub fn new(
+        config: Arc<Config>,
+        proxy: Arc<ProxyManager>,
+        streamer: Arc<Streamer>,
+        track_cache: Arc<TrackCache>,
+    ) -> Self {
         Self {
             config,
             proxy,
+            streamer,
+            track_cache,
             locks: Mutex::new(HashMap::new()),
         }
     }
@@ -121,123 +67,45 @@ impl Downloader {
             return Ok(existing);
         }
 
+        let track_key = LoudnessAnalyzer::track_key(&req.artist, &req.title);
+        let (audio_bytes, content_type) = self.fetch_audio_bytes(&track_key, &req).await?;
+
         let ext = &self.config.audio_format;
-        let temp_stem = format!(".uncensor_{stem}");
-        let temp_template = self
+        let temp_audio = self
             .config
             .output_dir
-            .join(format!("{temp_stem}.%(ext)s"));
-        let temp_audio = self.config.output_dir.join(format!("{temp_stem}.{ext}"));
+            .join(format!(".uncensor_{stem}.{ext}"));
         let final_audio = self.config.output_dir.join(format!("{stem}.{ext}"));
 
         if temp_audio.exists() {
             let _ = tokio::fs::remove_file(&temp_audio).await;
         }
 
-        let mut downloaded = false;
-        let mut tried_urls = HashSet::new();
-        let proxy_url = self.proxy.effective_url().await;
-        let mut last_err = if let Some(ref ov_url) = req.override_url {
-            info!(
-                "downloading manual SoundCloud override for '{} - {}': {}",
-                req.artist.trim(),
-                req.title.trim(),
-                ov_url
-            );
-            match self.run_yt_dlp(ov_url, &temp_template, proxy_url.as_deref()).await {
-                Ok(()) if temp_audio.is_file() => {
-                    downloaded = true;
-                    None
-                }
-                Ok(()) => {
-                    let _ = tokio::fs::remove_file(&temp_audio).await;
-                    return Err("yt-dlp finished without creating output audio file for override URL".to_string());
-                }
-                Err(err) => {
-                    let _ = tokio::fs::remove_file(&temp_audio).await;
-                    return Err(format!("override download failed: {err}"));
-                }
-            }
+        if ext == "mp3" && is_mp3_audio(&audio_bytes, &content_type) {
+            tokio::fs::write(&temp_audio, &audio_bytes)
+                .await
+                .map_err(|e| format!("failed to write audio file: {e}"))?;
         } else {
-            let primary_query = format!("scsearch20:{} - {}", req.artist.trim(), req.title.trim());
-
-            match search_soundcloud_candidates(
-                &self.config.yt_dlp_path,
-                &primary_query,
-                proxy_url.as_deref(),
-            )
-            .await
-            {
-                Ok(candidates) => {
-                    self.try_download_candidates(
-                        &candidates,
-                        &req,
-                        &temp_template,
-                        &temp_audio,
-                        proxy_url.as_deref(),
-                        &mut tried_urls,
-                        &mut downloaded,
-                    )
-                    .await
-                }
-                Err(err) => {
-                    warn!("SoundCloud search failed ({err})");
-                    Some(err)
-                }
-            }
-        };
-
-        if !downloaded {
-            let q_unc = format!(
-                "scsearch15:{} - {} uncensored",
-                req.artist.trim(),
-                req.title.trim()
-            );
-            let q_rus = format!(
-                "scsearch15:{} - {} без цензуры",
-                req.artist.trim(),
-                req.title.trim()
-            );
-            let (res_a, res_b) = tokio::join!(
-                search_soundcloud_candidates(&self.config.yt_dlp_path, &q_unc, proxy_url.as_deref()),
-                search_soundcloud_candidates(&self.config.yt_dlp_path, &q_rus, proxy_url.as_deref()),
-            );
-
-            let mut secondary = Vec::new();
-            for res in [res_a, res_b] {
-                match res {
-                    Ok(list) => secondary.extend(list),
-                    Err(err) => last_err = Some(err),
-                }
+            let temp_src = self
+                .config
+                .output_dir
+                .join(format!(".uncensor_src_{stem}.bin"));
+            if let Err(err) = tokio::fs::write(&temp_src, &audio_bytes).await {
+                let _ = tokio::fs::remove_file(&temp_src).await;
+                return Err(format!("failed to write temporary source audio: {e}", e = err));
             }
 
-            if !secondary.is_empty() {
-                if let Some(err) = self
-                    .try_download_candidates(
-                        &secondary,
-                        &req,
-                        &temp_template,
-                        &temp_audio,
-                        proxy_url.as_deref(),
-                        &mut tried_urls,
-                        &mut downloaded,
-                    )
-                    .await
-                {
-                    last_err = Some(err);
-                }
-            }
-        }
+            let transcode_res = self.transcode_with_ffmpeg(&temp_src, &temp_audio, ext).await;
+            let _ = tokio::fs::remove_file(&temp_src).await;
 
-        if !downloaded || !temp_audio.is_file() {
-            let _ = tokio::fs::remove_file(&temp_audio).await;
-            return Err(last_err.unwrap_or_else(|| {
-                format!(
-                    "no playable SoundCloud track found for '{} - {}' (DRM or unavailable)",
-                    req.artist.trim(),
-                    req.title.trim()
-                )
-            }));
+            if let Err(err) = transcode_res {
+                let _ = tokio::fs::remove_file(&temp_audio).await;
+                return Err(err);
+            }
+            if !temp_audio.is_file() {
+                let _ = tokio::fs::remove_file(&temp_audio).await;
+                return Err("ffmpeg finished without creating output audio file".to_string());
+            }
         }
 
         let cover_bytes = match req.cover_url.as_deref() {
@@ -270,80 +138,91 @@ impl Downloader {
         Ok(final_audio)
     }
 
-    async fn try_download_candidates(
+    async fn fetch_audio_bytes(
         &self,
-        candidates: &[SoundCloudCandidate],
+        track_key: &str,
         req: &DownloadRequest,
-        temp_template: &Path,
-        temp_audio: &Path,
-        proxy_url: Option<&str>,
-        tried_urls: &mut HashSet<String>,
-        downloaded: &mut bool,
-    ) -> Option<String> {
-        let mut last_err = None;
-        for allow_reupload in [false, true] {
-            for best in select_soundcloud_candidates(candidates, &req.artist, &req.title, allow_reupload)
-            {
-                let Some(target_url) = best.target_url() else {
-                    continue;
-                };
-                if !tried_urls.insert(target_url.to_string()) {
-                    continue;
-                }
+    ) -> Result<(Bytes, String), String> {
+        if let Some(entry) = self
+            .track_cache
+            .get_completed(track_key, req.override_url.as_deref())
+            .await
+        {
+            if let Some((bytes, ct, _)) = entry.snapshot_completed().await {
                 info!(
-                    "selected SoundCloud track: '{}' by '{}' (plays: {})",
-                    best.title.as_deref().unwrap_or(""),
-                    best.uploader.as_deref().unwrap_or("unknown"),
-                    best.view_count.unwrap_or(0)
+                    "reusing cached audio ({} bytes) for download: '{} - {}'",
+                    bytes.len(),
+                    req.artist.trim(),
+                    req.title.trim()
                 );
-                match self.run_yt_dlp(target_url, temp_template, proxy_url).await {
-                    Ok(()) if temp_audio.is_file() => {
-                        *downloaded = true;
-                        return None;
-                    }
-                    Ok(()) => {
-                        last_err = Some("yt-dlp finished without creating output audio file".to_string());
-                    }
-                    Err(err) => {
-                        warn!("SoundCloud download failed ({err}), trying next candidate");
-                        let _ = tokio::fs::remove_file(temp_audio).await;
-                        last_err = Some(err);
-                    }
-                }
+                return Ok((bytes, ct));
             }
         }
-        last_err
+
+        let resolved = if let Some(ref ov_url) = req.override_url {
+            info!(
+                "resolving manual SoundCloud override for download '{} - {}': {}",
+                req.artist.trim(),
+                req.title.trim(),
+                ov_url
+            );
+            self.streamer
+                .resolve_override_url(&req.artist, &req.title, ov_url)
+                .await?
+        } else {
+            self.streamer
+                .resolve(&req.artist, &req.title, req.duration_ms)
+                .await?
+        };
+
+        let base_url = format!("http://{}:{}", self.config.host, self.config.port);
+        let entry = self
+            .track_cache
+            .get_or_start(
+                track_key.to_string(),
+                req.artist.clone(),
+                req.title.clone(),
+                resolved,
+                base_url,
+            )
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(180), entry.wait_completed())
+            .await
+            .map_err(|_| "track download timed out after 180s".to_string())?
     }
 
-    async fn run_yt_dlp(
+    async fn transcode_with_ffmpeg(
         &self,
-        search_query: &str,
-        output_template: &Path,
-        proxy_url: Option<&str>,
+        input: &Path,
+        output: &Path,
+        ext: &str,
     ) -> Result<(), String> {
-        let mut cmd = Command::new(&self.config.yt_dlp_path);
-        cmd.arg("--no-playlist")
-            .arg("--extract-audio")
-            .arg("--audio-format")
-            .arg(&self.config.audio_format)
-            .arg("--audio-quality")
-            .arg("0")
-            .arg("--no-warnings")
-            .arg("--quiet")
-            .arg("-o")
-            .arg(output_template);
+        let mut cmd = Command::new(&self.config.ffmpeg_path);
+        cmd.arg("-y")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-i")
+            .arg(input)
+            .arg("-vn")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-        if let Some(p) = proxy_url {
-            cmd.arg("--proxy").arg(p);
+        if ext == "m4a" {
+            cmd.arg("-c:a")
+                .arg("aac")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-movflags")
+                .arg("+faststart");
+        } else {
+            cmd.arg("-c:a").arg("libmp3lame").arg("-b:a").arg("192k");
         }
 
-        if let Some(parent) = Path::new(&self.config.ffmpeg_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                cmd.arg("--ffmpeg-location").arg(parent);
-            }
-        }
-
-        cmd.arg(search_query);
+        cmd.arg(output);
 
         #[cfg(windows)]
         {
@@ -351,16 +230,16 @@ impl Downloader {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = cmd
+        let out = cmd
             .output()
             .await
-            .map_err(|e| format!("failed to spawn yt-dlp ({}): {e}", self.config.yt_dlp_path))?;
+            .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", self.config.ffmpeg_path))?;
 
-        if output.status.success() {
+        if out.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("exit {}: {}", output.status, stderr.trim()))
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("ffmpeg exit {}: {}", out.status, stderr.trim()))
         }
     }
 
@@ -375,7 +254,14 @@ impl Downloader {
     }
 
     async fn fetch_cover(&self, url: &str) -> Option<Vec<u8>> {
-        let resp = self.proxy.general_client().await.get(url).send().await.ok()?;
+        let resp = self
+            .proxy
+            .general_client()
+            .await
+            .get(url)
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -383,49 +269,15 @@ impl Downloader {
     }
 }
 
-pub(crate) async fn search_soundcloud_candidates(
-    yt_dlp_path: &str,
-    query: &str,
-    proxy_url: Option<&str>,
-) -> Result<Vec<SoundCloudCandidate>, String> {
-    let mut cmd = Command::new(yt_dlp_path);
-    cmd.arg("--dump-json")
-        .arg("--flat-playlist")
-        .arg("--no-warnings")
-        .arg("--quiet")
-        .arg("--ignore-errors");
-
-    if let Some(p) = proxy_url {
-        cmd.arg("--proxy").arg(p);
+fn is_mp3_audio(bytes: &[u8], content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("mpeg") || ct.contains("mp3") {
+        return true;
     }
-
-    cmd.arg(query);
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    if bytes.starts_with(b"ID3") {
+        return true;
     }
-
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("failed to spawn yt-dlp ({yt_dlp_path}): {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let candidates: Vec<SoundCloudCandidate> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_str::<SoundCloudCandidate>(line).ok())
-        .collect();
-
-    if candidates.is_empty() && !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("exit {}: {}", output.status, stderr.trim()));
-    }
-
-    Ok(candidates)
+    bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0
 }
 
 pub fn find_local_file(output_dir: &Path, artist: &str, title: &str) -> Option<PathBuf> {
@@ -484,79 +336,35 @@ fn write_tags(
 mod tests {
     use super::*;
 
-    fn cand(
-        title: &str,
-        uploader: &str,
-        view_count: Option<u64>,
-        like_count: Option<u64>,
-        url: &str,
-    ) -> SoundCloudCandidate {
-        SoundCloudCandidate {
-            url: Some(url.to_string()),
-            webpage_url: Some(url.to_string()),
-            title: Some(title.to_string()),
-            uploader: Some(uploader.to_string()),
-            artists: Vec::new(),
-            view_count,
-            like_count,
-        }
+    #[test]
+    fn detects_mp3_by_content_type_and_magic_bytes() {
+        assert!(is_mp3_audio(b"anything", "audio/mpeg"));
+        assert!(is_mp3_audio(b"anything", "audio/mp3; charset=binary"));
+        assert!(is_mp3_audio(b"ID3\x03\x00\x00\x00\x00\x00\x00", "application/octet-stream"));
+        assert!(is_mp3_audio(&[0xFF, 0xFB, 0x90, 0x00], "application/octet-stream"));
+        assert!(!is_mp3_audio(b"\x00\x00\x00\x18ftypM4A ", "audio/mp4"));
+        assert!(!is_mp3_audio(b"OggS\x00\x02", "audio/ogg"));
     }
 
     #[test]
-    fn selects_most_popular_exact_match_and_ignores_variants() {
-        let candidates = vec![
-            cand(
-                "ты уебалась головой (sped up)",
-                "CUPSIZE",
-                Some(9_000_000),
-                Some(500_000),
-                "https://soundcloud.com/cupsize/spedup",
-            ),
-            cand(
-                "ты уебалась головой",
-                "CUPSIZE",
-                Some(150_000),
-                Some(12_000),
-                "https://soundcloud.com/cupsize/orig-low",
-            ),
-            cand(
-                "ты уебалась головой",
-                "CUPSIZE",
-                Some(1_200_000),
-                Some(50_000),
-                "https://soundcloud.com/cupsize/orig-top",
-            ),
-        ];
+    fn finds_existing_local_file_with_supported_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "spicetify_uncensor_dl_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let ranked = select_soundcloud_candidates(&candidates, "CUPSIZE", "ты уебалась головой", false);
-        let best = ranked.first().expect("expected exact match");
-        assert_eq!(
-            best.target_url(),
-            Some("https://soundcloud.com/cupsize/orig-top")
-        );
-    }
+        let stem = sanitize_filename("Artist", "Track");
+        let m4a = dir.join(format!("{stem}.m4a"));
+        std::fs::write(&m4a, b"data").expect("write m4a");
+        assert_eq!(find_local_file(&dir, "Artist", "Track"), Some(m4a));
 
-    #[test]
-    fn tiebreaks_by_like_count_when_views_equal() {
-        let candidates = vec![
-            cand(
-                "Я люблю лин",
-                "uglystephan",
-                Some(500_000),
-                Some(10_000),
-                "https://soundcloud.com/u/1",
-            ),
-            cand(
-                "uglystephan - Я люблю лин",
-                "reup",
-                Some(500_000),
-                Some(25_000),
-                "https://soundcloud.com/u/2",
-            ),
-        ];
+        let mp3 = dir.join(format!("{stem}.mp3"));
+        std::fs::write(&mp3, b"data").expect("write mp3");
+        assert_eq!(find_local_file(&dir, "Artist", "Track"), Some(mp3));
 
-        let ranked = select_soundcloud_candidates(&candidates, "uglystephan", "Я люблю лин", false);
-        let best = ranked.first().expect("expected exact match");
-        assert_eq!(best.target_url(), Some("https://soundcloud.com/u/2"));
+        assert_eq!(find_local_file(&dir, "Other", "Missing"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

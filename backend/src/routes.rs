@@ -266,6 +266,7 @@ struct DownloadPayload {
     title: String,
     album: Option<String>,
     cover_url: Option<String>,
+    duration_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -301,6 +302,7 @@ async fn download(
             .get(&payload.artist, &payload.title)
             .await
             .map(|o| o.soundcloud_url),
+        duration_ms: payload.duration_ms,
     };
 
     match state.downloader.download(req).await {

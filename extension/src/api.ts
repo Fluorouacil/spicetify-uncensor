@@ -81,6 +81,7 @@ export interface DownloadPayload {
   title: string;
   album?: string;
   cover_url?: string;
+  duration_ms?: number;
 }
 
 export interface DownloadResponse {

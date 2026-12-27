@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -133,6 +133,7 @@ fn source_matches(actual: Option<&str>, expected: Option<&str>) -> bool {
 
 pub struct CachedTrackEntry {
     entry_gen: u64,
+    cancelled: AtomicBool,
     state: RwLock<TrackBufferState>,
     tx: watch::Sender<u64>,
 }
@@ -143,9 +144,40 @@ impl CachedTrackEntry {
         let (tx, _rx) = watch::channel(0u64);
         Arc::new(Self {
             entry_gen,
+            cancelled: AtomicBool::new(false),
             state: RwLock::new(TrackBufferState::new(source_url, version)),
             tx,
         })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.bump();
+    }
+
+    pub async fn wait_completed(&self) -> Result<(Bytes, String), String> {
+        let mut rx = self.tx.subscribe();
+        loop {
+            {
+                let state = self.state.read().await;
+                if let Some(err) = &state.failed {
+                    return Err(err.clone());
+                }
+                if state.complete {
+                    return state
+                        .frozen
+                        .clone()
+                        .map(|b| (b, state.content_type.clone()))
+                        .ok_or_else(|| "cached track completed with empty buffer".to_string());
+                }
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err("track download cancelled".to_string());
+            }
+            if rx.changed().await.is_err() {
+                return Err("track cache channel closed".to_string());
+            }
+        }
     }
 
     fn bump(&self) {
@@ -216,11 +248,14 @@ impl TrackCacheStore {
     }
 
     fn remove_key(&mut self, key: &str) {
-        self.entries.remove(key);
-        self.entry_meta.remove(key);
         if let Some((_, handle)) = self.tasks.remove(key) {
             handle.abort();
+            if let Some(entry) = self.entries.get(key) {
+                entry.cancel();
+            }
         }
+        self.entries.remove(key);
+        self.entry_meta.remove(key);
         if let Some(pos) = self.lru.iter().position(|k| k == key) {
             self.lru.remove(pos);
         }
@@ -578,8 +613,12 @@ impl TrackCache {
         let clear_gen = self.alloc_gen();
         {
             let mut guard = self.inner.lock().await;
-            for (_, (_, handle)) in guard.tasks.drain() {
+            let drained_tasks: Vec<_> = guard.tasks.drain().collect();
+            for (k, (_, handle)) in drained_tasks {
                 handle.abort();
+                if let Some(entry) = guard.entries.get(&k) {
+                    entry.cancel();
+                }
             }
             guard.global_clear_gen = clear_gen;
             guard.invalidated_gen.clear();
